@@ -70,32 +70,40 @@ func (mc *MetricsCollector) Run(ctx context.Context) (err error) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			mc.collect()
+			mc.collect(nvml.DeviceGetCount, nvml.DeviceGetHandleByIndex)
 		}
 	}
 }
 
-func (mc *MetricsCollector) collect() {
+func (mc *MetricsCollector) collect(
+	getDeviceCount func() (int, nvml.Return),
+	getDeviceByIndex func(int) (nvml.Device, nvml.Return),
+) {
 	currentMetrics := make(map[model.GpuContainerKey]map[string]*model.GpuContainerMetrics)
 
-	deviceCount, ret := nvml.DeviceGetCount()
+	deviceCount, ret := getDeviceCount()
 	if ret != nvml.SUCCESS {
 		log.Printf("nvml: get device count failed: %s", nvml.ErrorString(ret))
 		return
 	}
 
+	seen := make(map[string]bool, deviceCount)
+	enumerationComplete := true
 	for i := 0; i < deviceCount; i++ {
-		device, ret := nvml.DeviceGetHandleByIndex(i)
+		device, ret := getDeviceByIndex(i)
 		if ret != nvml.SUCCESS {
 			log.Printf("nvml: get device handle for index %d failed: %s", i, nvml.ErrorString(ret))
+			enumerationComplete = false
 			continue
 		}
 
 		uuid, ret := device.GetUUID()
 		if ret != nvml.SUCCESS || uuid == value.Empty {
 			log.Printf("nvml: get uuid for device index %d failed: %s", i, nvml.ErrorString(ret))
+			enumerationComplete = false
 			continue
 		}
+		seen[uuid] = true
 
 		info, ok := mc.devices[uuid]
 		if !ok {
@@ -133,6 +141,18 @@ func (mc *MetricsCollector) collect() {
 		mc.collectDevice(device, info, currentMetrics)
 	}
 
+	if enumerationComplete {
+		for uuid, info := range mc.devices {
+			if seen[uuid] {
+				continue
+			}
+			mc.gmp.DeviceMemoryTotalBytes.DeleteLabelValues(mc.cfg.NodeName, uuid, info.ModelName)
+			delete(mc.devices, uuid)
+			delete(mc.utilizationLastSeenByGpu, uuid)
+			delete(mc.extendedUtilizationLastSeenByGpu, uuid)
+		}
+	}
+
 	mc.reportMetrics(currentMetrics)
 }
 
@@ -157,8 +177,12 @@ func (mc *MetricsCollector) collectDevice(
 		if !ok {
 			continue
 		}
-		gpuMetrics.MemoryBytes += usedGpuMemory
-		gpuMetrics.MemoryTotalBytes = info.TotalMemory
+		gpuMetrics.MemorySampled = true
+		if usedGpuMemory == math.MaxUint64 {
+			gpuMetrics.MemoryIncomplete = true
+		} else {
+			gpuMetrics.MemoryBytes += usedGpuMemory
+		}
 		mc.enrichGpuMetrics(
 			gpuMetrics,
 			info,
@@ -306,8 +330,10 @@ func getRunningProcessMemory(device nvml.Device) map[uint32]uint64 {
 
 func addRunningProcessMemory(processMemory map[uint32]uint64, processes []nvml.ProcessInfo) {
 	for _, proc := range processes {
-		// NVML uses UINT64_MAX when per-process memory is unavailable.
-		if proc.UsedGpuMemory != math.MaxUint64 && proc.UsedGpuMemory > processMemory[proc.Pid] {
+		previous, seen := processMemory[proc.Pid]
+		// Keep unknown PIDs, but prefer a valid reading from either process list.
+		if !seen || previous == math.MaxUint64 ||
+			(proc.UsedGpuMemory != math.MaxUint64 && proc.UsedGpuMemory > previous) {
 			processMemory[proc.Pid] = proc.UsedGpuMemory
 		}
 	}
@@ -475,10 +501,7 @@ func (mc *MetricsCollector) reportMetrics(
 
 			var totalMemory float64
 			if calculatedValues == nil {
-				totalMemory = float64(perDeviceMetrics.MemoryTotalBytes)
-				if totalMemory == 0 {
-					totalMemory = float64(devInfo.TotalMemory)
-				}
+				totalMemory = float64(devInfo.TotalMemory)
 			} else {
 				prometheus.SetValue(mc.gmp.Requests, containerLabels, calculatedValues.Requests)
 				prometheus.SetValue(mc.gmp.Limits, containerLabels, calculatedValues.Limits)
@@ -493,6 +516,7 @@ func (mc *MetricsCollector) reportMetrics(
 				memory,
 				float64(perDeviceMetrics.ProtectedMemoryBytes),
 				memoryFootprint,
+				perDeviceMetrics.MemorySampled && !perDeviceMetrics.MemoryIncomplete,
 			)
 			_ = prometheus.AddValueConditional(
 				mc.gmp.SmUtil,

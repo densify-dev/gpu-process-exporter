@@ -89,6 +89,8 @@ kubex_gpu_container_memory_bytes
     kubex_gpu_device_memory_total_bytes
 ```
 
+The exporter omits container usage and footprint samples when it cannot measure the container's full GPU memory usage.
+
 This exporter provides the capacity gauge because DCGM Exporter added its 
 `DCGM_FI_DEV_FB_CAPACITY_BYTES` to be collected by default only in a [recent release](https://github.com/NVIDIA/dcgm-exporter/releases/tag/4.9.0), and as DCGM exporter is part of the infrastructure there's no guarantee this metric is available.
 

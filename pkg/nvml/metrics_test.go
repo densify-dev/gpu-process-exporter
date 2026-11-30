@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 	"unsafe"
 
 	nvmlapi "github.com/NVIDIA/go-nvml/pkg/nvml"
@@ -231,30 +232,37 @@ func TestGetRunningProcessMemoryDeduplicatesComputeAndGraphicsProcesses(t *testi
 			return []nvmlapi.ProcessInfo{
 				{Pid: 41, UsedGpuMemory: 128},
 				{Pid: 42, UsedGpuMemory: math.MaxUint64},
+				{Pid: 43, UsedGpuMemory: math.MaxUint64},
+				{Pid: 44, UsedGpuMemory: 0},
 			}, nvmlapi.SUCCESS
 		},
 		GetGraphicsRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
 			return []nvmlapi.ProcessInfo{
 				{Pid: 41, UsedGpuMemory: 256},
+				{Pid: 43, UsedGpuMemory: 0},
+				{Pid: 44, UsedGpuMemory: math.MaxUint64},
 			}, nvmlapi.SUCCESS
 		},
 	}
 
 	got := getRunningProcessMemory(device)
 
-	if len(got) != 1 {
-		t.Fatalf("len(got) = %d, want 1: %+v", len(got), got)
-	}
-	if got[41] != 256 {
-		t.Fatalf("deduplicated process memory = %d, want 256", got[41])
+	want := map[uint32]uint64{41: 256, 42: math.MaxUint64, 43: 0, 44: 0}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("deduplicated process memory = %v, want %v", got, want)
 	}
 }
 
-func TestCollectDeviceReportsCapacityAndSumsContainerMemory(t *testing.T) {
-	cfg := &config.Config{NodeName: testNodeNameNVML, HostProcMountPoint: t.TempDir()}
+func TestCollectReportsCapacityAndCompleteContainerMemory(t *testing.T) {
+	cfg := &config.Config{
+		NodeName:           testNodeNameNVML,
+		HostProcMountPoint: t.TempDir(),
+		DriverPollInterval: time.Second,
+	}
 	const (
 		podUID      = "abcdef01-2345-6789-abcd-ef0123456789"
 		containerID = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		uuid        = "gpu-uuid-a"
 	)
 	for _, pid := range []int{31, 32} {
 		procDir := filepath.Join(cfg.HostProcMountPoint, strconv.Itoa(pid))
@@ -268,7 +276,14 @@ func TestCollectDeviceReportsCapacityAndSumsContainerMemory(t *testing.T) {
 	}
 
 	var processes []nvmlapi.ProcessInfo
+	var samples []nvmlapi.ProcessUtilizationSample
+	info := &model.DeviceInfo{
+		Uuid: uuid, ModelName: testModelNameNVML, TotalMemory: 8 * model.MiB, AccountingEnabled: true,
+	}
 	device := &nvmlmock.Device{
+		GetUUIDFunc: func() (string, nvmlapi.Return) {
+			return uuid, nvmlapi.SUCCESS
+		},
 		GetComputeRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
 			return processes, nvmlapi.SUCCESS
 		},
@@ -278,8 +293,11 @@ func TestCollectDeviceReportsCapacityAndSumsContainerMemory(t *testing.T) {
 		GetRunningProcessDetailListFunc: func() (nvmlapi.ProcessDetailList, nvmlapi.Return) {
 			return nvmlapi.ProcessDetailList{}, nvmlapi.ERROR_NOT_SUPPORTED
 		},
+		GetAccountingStatsFunc: func(uint32) (nvmlapi.AccountingStats, nvmlapi.Return) {
+			return nvmlapi.AccountingStats{}, nvmlapi.ERROR_NOT_SUPPORTED
+		},
 		GetProcessUtilizationFunc: func(uint64) ([]nvmlapi.ProcessUtilizationSample, nvmlapi.Return) {
-			return nil, nvmlapi.ERROR_NOT_SUPPORTED
+			return samples, nvmlapi.SUCCESS
 		},
 		GetProcessesUtilizationInfoFunc: func() (nvmlapi.ProcessesUtilizationInfo, nvmlapi.Return) {
 			return nvmlapi.ProcessesUtilizationInfo{}, nvmlapi.ERROR_NOT_SUPPORTED
@@ -288,29 +306,81 @@ func TestCollectDeviceReportsCapacityAndSumsContainerMemory(t *testing.T) {
 
 	store := &kube.Store{}
 	setUnexportedField(store, "mapper", process.NewMapper(cfg))
+	key := &model.GpuContainerKey{PodUid: podUID, ContainerId: containerID}
+	setUnexportedField(store, "gpuContainers", map[types.UID]map[string]*model.GpuContainer{
+		podUID: {containerID: {
+			GpuContainerKey: key,
+			NodeName:        cfg.NodeName,
+			DeviceLabels:    make(map[string]*model.DeviceModelFingerprint),
+		}},
+	})
 	gmp := newTestGpuMetricsProvider()
 	mc := NewMetricsCollector(store, cfg, gmp)
-	info := &model.DeviceInfo{Uuid: "gpu-uuid-a", ModelName: testModelNameNVML, TotalMemory: 8 * model.MiB}
-	current := make(map[model.GpuContainerKey]map[string]*model.GpuContainerMetrics)
+	mc.devices[uuid] = info
+	collect := func(count int, countStatus, handleStatus nvmlapi.Return) {
+		t.Helper()
+		mc.collect(
+			func() (int, nvmlapi.Return) { return count, countStatus },
+			func(int) (nvmlapi.Device, nvmlapi.Return) { return device, handleStatus },
+		)
+	}
+	assertGauges := func(vec *clientprom.GaugeVec, want ...float64) {
+		t.Helper()
+		registry := clientprom.NewRegistry()
+		registry.MustRegister(vec)
+		families, err := registry.Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var values []float64
+		for _, family := range families {
+			for _, metric := range family.GetMetric() {
+				values = append(values, metric.GetGauge().GetValue())
+			}
+		}
+		if !reflect.DeepEqual(values, want) {
+			t.Fatalf("%v: gauge values = %v, want %v", vec, values, want)
+		}
+	}
 
-	mc.collectDevice(device, info, current)
-	if len(current) != 0 {
-		t.Fatalf("idle GPU has container metrics: %v", current)
-	}
-	capacity := gmp.DeviceMemoryTotalBytes.WithLabelValues(cfg.NodeName, info.Uuid, info.ModelName)
-	if got := gaugeValue(t, capacity); got != float64(info.TotalMemory) {
-		t.Fatalf("idle GPU capacity = %v, want %d", got, info.TotalMemory)
-	}
+	collect(1, nvmlapi.SUCCESS, nvmlapi.SUCCESS)
+	assertGauges(gmp.DeviceMemoryTotalBytes, float64(info.TotalMemory))
+	assertGauges(gmp.MemoryBytes)
 
 	processes = []nvmlapi.ProcessInfo{{Pid: 31, UsedGpuMemory: 128}, {Pid: 32, UsedGpuMemory: 256}}
-	mc.collectDevice(device, info, current)
-	key := model.GpuContainerKey{PodUid: podUID, ContainerId: containerID}
-	if metrics := current[key][info.Uuid]; metrics == nil || metrics.MemoryBytes != 384 {
-		t.Fatalf("container metrics = %+v, want 384 bytes of memory", metrics)
+	collect(1, nvmlapi.SUCCESS, nvmlapi.SUCCESS)
+	assertGauges(gmp.MemoryBytes, 384)
+	assertGauges(gmp.MemoryFootprint, 100.0*384/float64(info.TotalMemory))
+
+	processes[1].UsedGpuMemory = math.MaxUint64
+	accountingCalls := len(device.GetAccountingStatsCalls())
+	collect(1, nvmlapi.SUCCESS, nvmlapi.SUCCESS)
+	assertGauges(gmp.MemoryBytes)
+	assertGauges(gmp.MemoryFootprint)
+	assertGauges(gmp.MemoryTotalBytes, float64(info.TotalMemory))
+	if got := len(device.GetAccountingStatsCalls()) - accountingCalls; got != 2 {
+		t.Fatalf("accounting queries with one unknown memory reading = %d, want 2", got)
 	}
-	if got := gaugeValue(t, capacity); got != float64(info.TotalMemory) {
-		t.Fatalf("active GPU capacity = %v, want %d", got, info.TotalMemory)
+
+	processes[0].UsedGpuMemory = math.MaxUint64
+	samples = []nvmlapi.ProcessUtilizationSample{{Pid: 31, TimeStamp: 1, SmUtil: 10}}
+	collect(1, nvmlapi.SUCCESS, nvmlapi.SUCCESS)
+	assertGauges(gmp.MemoryBytes)
+	assertGauges(gmp.MemoryFootprint)
+	_, perDeviceLabels, _, _, _ := mc.store.GetMetricLabelsAndValues(key, info)
+	if got := counterValue(t, gmp.SmUtil.WithLabelValues(perDeviceLabels...)); got != 10 {
+		t.Fatalf("utilization with unknown memory = %v, want 10", got)
 	}
+
+	processes = []nvmlapi.ProcessInfo{{Pid: 31, UsedGpuMemory: 0}}
+	collect(1, nvmlapi.SUCCESS, nvmlapi.SUCCESS)
+	assertGauges(gmp.MemoryBytes, 0)
+	assertGauges(gmp.MemoryFootprint, 0)
+	collect(0, nvmlapi.ERROR_UNKNOWN, nvmlapi.SUCCESS)
+	collect(1, nvmlapi.SUCCESS, nvmlapi.ERROR_GPU_IS_LOST)
+	assertGauges(gmp.DeviceMemoryTotalBytes, float64(info.TotalMemory))
+	collect(0, nvmlapi.SUCCESS, nvmlapi.SUCCESS)
+	assertGauges(gmp.DeviceMemoryTotalBytes)
 }
 
 func TestReportMetricsSetsGaugesAndCounters(t *testing.T) {
@@ -359,6 +429,7 @@ func TestReportMetricsSetsGaugesAndCounters(t *testing.T) {
 		*gc.GpuContainerKey: {
 			uuid: {
 				MemoryBytes:              512,
+				MemorySampled:            true,
 				ProtectedMemoryBytes:     8,
 				SmUtil:                   4,
 				MemUtil:                  5,
