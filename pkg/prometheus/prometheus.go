@@ -45,6 +45,7 @@ const (
 	MetricLimitsName                   = "kubex_gpu_container_limits"
 	MetricMemoryBytesName              = "kubex_gpu_container_memory_bytes"
 	MetricMemoryTotalBytesName         = "kubex_gpu_container_memory_total_bytes"
+	MetricDeviceMemoryTotalBytesName   = "kubex_gpu_device_memory_total_bytes"
 	MetricMemoryFootprintName          = "kubex_gpu_container_memory_footprint_percent"
 	MetricSmUtilName                   = "kubex_gpu_container_sm_utilization_percent_seconds_total"
 	MetricMemoryUtilName               = "kubex_gpu_container_memory_utilization_percent_seconds_total"
@@ -66,6 +67,7 @@ type GpuMetricsProvider struct {
 	Limits                   *prometheus.GaugeVec
 	MemoryBytes              *prometheus.GaugeVec
 	MemoryTotalBytes         *prometheus.GaugeVec
+	DeviceMemoryTotalBytes   *prometheus.GaugeVec
 	MemoryFootprint          *prometheus.GaugeVec
 	SmUtil                   *prometheus.CounterVec
 	MemoryUtil               *prometheus.CounterVec
@@ -104,10 +106,15 @@ func NewGpuMetricsProvider() *GpuMetricsProvider {
 	perDeviceLabels = append(perDeviceLabels, LabelGpuUuid, LabelGpuModel)
 	protectedMemoryBytes := newGaugeVec(MetricProtectedMemoryBytesName, MetricHelpBytes, perDeviceLabels)
 	return &GpuMetricsProvider{
-		Requests:                 newGaugeVec(MetricRequestsName, MetricHelpNumberGpus, containerLabels),
-		Limits:                   newGaugeVec(MetricLimitsName, MetricHelpNumberGpus, containerLabels),
-		MemoryBytes:              newGaugeVec(MetricMemoryBytesName, MetricHelpBytes, perDeviceLabels),
-		MemoryTotalBytes:         newGaugeVec(MetricMemoryTotalBytesName, MetricHelpBytes, perDeviceLabels),
+		Requests:         newGaugeVec(MetricRequestsName, MetricHelpNumberGpus, containerLabels),
+		Limits:           newGaugeVec(MetricLimitsName, MetricHelpNumberGpus, containerLabels),
+		MemoryBytes:      newGaugeVec(MetricMemoryBytesName, MetricHelpBytes, perDeviceLabels),
+		MemoryTotalBytes: newGaugeVec(MetricMemoryTotalBytesName, MetricHelpBytes, perDeviceLabels),
+		DeviceMemoryTotalBytes: newGaugeVec(
+			MetricDeviceMemoryTotalBytesName,
+			"Total physical GPU memory in bytes",
+			[]string{LabelNode, LabelGpuUuid, LabelGpuModel},
+		),
 		MemoryFootprint:          newGaugeVec(MetricMemoryFootprintName, MetricHelpPercent, perDeviceLabels),
 		SmUtil:                   newCounterVec(MetricSmUtilName, MetricHelpUtilizationCumulative, perDeviceLabels),
 		MemoryUtil:               newCounterVec(MetricMemoryUtilName, MetricHelpUtilizationCumulative, perDeviceLabels),

@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"math"
 	"sort"
 	"time"
 	"unsafe"
@@ -129,44 +130,56 @@ func (mc *MetricsCollector) collect() {
 			mc.devices[uuid] = info
 		}
 
-		processDetailMap := mc.getProcessDetailMap(device)
-		accountingStatsMap := make(map[uint32]nvml.AccountingStats)
-		accountingStatsKnown := make(map[uint32]bool)
-		enrichedPids := make(map[uint32]bool)
-
-		for pid, usedGpuMemory := range getRunningProcessMemory(device) {
-			gpuMetrics, ok := mc.getOrCreateGpuMetrics(currentMetrics, uuid, pid)
-			if !ok {
-				continue
-			}
-			gpuMetrics.MemoryBytes = usedGpuMemory
-			gpuMetrics.MemoryTotalBytes = info.TotalMemory
-			if !enrichedPids[pid] {
-				mc.enrichGpuMetrics(
-					gpuMetrics,
-					info,
-					device,
-					pid,
-					processDetailMap,
-					accountingStatsMap,
-					accountingStatsKnown,
-				)
-				enrichedPids[pid] = true
-			}
-		}
-		mc.collectUtilization(
-			uuid,
-			device,
-			info,
-			currentMetrics,
-			processDetailMap,
-			accountingStatsMap,
-			enrichedPids,
-			accountingStatsKnown,
-		)
+		mc.collectDevice(device, info, currentMetrics)
 	}
 
 	mc.reportMetrics(currentMetrics)
+}
+
+func (mc *MetricsCollector) collectDevice(
+	device nvml.Device,
+	info *model.DeviceInfo,
+	currentMetrics map[model.GpuContainerKey]map[string]*model.GpuContainerMetrics,
+) {
+	prometheus.SetValue(
+		mc.gmp.DeviceMemoryTotalBytes,
+		[]string{mc.cfg.NodeName, info.Uuid, info.ModelName},
+		float64(info.TotalMemory),
+	)
+
+	processDetailMap := mc.getProcessDetailMap(device)
+	accountingStatsMap := make(map[uint32]nvml.AccountingStats)
+	accountingStatsKnown := make(map[uint32]bool)
+	enrichedPids := make(map[uint32]bool)
+
+	for pid, usedGpuMemory := range getRunningProcessMemory(device) {
+		gpuMetrics, ok := mc.getOrCreateGpuMetrics(currentMetrics, info.Uuid, pid)
+		if !ok {
+			continue
+		}
+		gpuMetrics.MemoryBytes += usedGpuMemory
+		gpuMetrics.MemoryTotalBytes = info.TotalMemory
+		mc.enrichGpuMetrics(
+			gpuMetrics,
+			info,
+			device,
+			pid,
+			processDetailMap,
+			accountingStatsMap,
+			accountingStatsKnown,
+		)
+		enrichedPids[pid] = true
+	}
+	mc.collectUtilization(
+		info.Uuid,
+		device,
+		info,
+		currentMetrics,
+		processDetailMap,
+		accountingStatsMap,
+		enrichedPids,
+		accountingStatsKnown,
+	)
 }
 
 func (mc *MetricsCollector) getOrCreateGpuMetrics(
@@ -293,7 +306,8 @@ func getRunningProcessMemory(device nvml.Device) map[uint32]uint64 {
 
 func addRunningProcessMemory(processMemory map[uint32]uint64, processes []nvml.ProcessInfo) {
 	for _, proc := range processes {
-		if proc.UsedGpuMemory > processMemory[proc.Pid] {
+		// NVML uses UINT64_MAX when per-process memory is unavailable.
+		if proc.UsedGpuMemory != math.MaxUint64 && proc.UsedGpuMemory > processMemory[proc.Pid] {
 			processMemory[proc.Pid] = proc.UsedGpuMemory
 		}
 	}
