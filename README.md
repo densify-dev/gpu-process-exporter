@@ -89,7 +89,7 @@ kubex_gpu_container_memory_bytes
     kubex_gpu_device_memory_total_bytes
 ```
 
-The exporter omits container usage and footprint samples when it cannot measure the container's full GPU memory usage.
+Container memory usage and footprint series can be absent for two reasons: no GPU process was observed for the container on that GPU, or the exporter could not measure the container's full GPU memory usage. Prometheus percentiles skip missing samples, so idle gaps can raise a percentile compared with recording those periods as zero. Avoid filling all gaps with zero because that also hides collection failures.
 
 This exporter provides the capacity gauge because DCGM Exporter added its 
 `DCGM_FI_DEV_FB_CAPACITY_BYTES` to be collected by default only in a [recent release](https://github.com/NVIDIA/dcgm-exporter/releases/tag/4.9.0), and as DCGM exporter is part of the infrastructure there's no guarantee this metric is available.

@@ -83,13 +83,17 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           if ! notes=$(awk -v version="$VERSION" '
+            BEGIN {
+              release_url = ENVIRON["GITHUB_SERVER_URL"] "/" ENVIRON["GITHUB_REPOSITORY"] "/releases/tag/" version
+              self_link = "### [GitHub release notes](" release_url ")"
+            }
             !comment && /^##[[:space:]]/ {
               if (found || $2 != version) exit
               found = 1
               next
             }
             {
-              if (found) print
+              if (found && $0 != self_link) print
               line = $0
               if (comment) {
                 end = index(line, "-->")

@@ -1,6 +1,6 @@
 # Changelog
 
-For a stable release, set the first `##` heading to the release tag and date (for example, `## v1.2.3 - 2027-01-01`) and list the changes under it before tagging. The release workflow prepends those changes to GitHub's generated notes and copies them into the Helm chart changelog.
+For a stable release, set the first `##` heading to the release tag and date (for example, `## v1.2.3 — 2027-01-01`) and list user-facing changes under it before tagging. The release workflow skips the `GitHub release notes` self-link when copying the changes into the GitHub release and Helm chart changelog.
 
 ## v1.1.6 — 2026-11-30
 
@@ -8,8 +8,6 @@ For a stable release, set the first `##` heading to the release tag and date (fo
 
 - Added `kubex_gpu_device_memory_total_bytes` for physical GPU memory capacity, including idle GPUs.
 - Fixed container GPU memory usage to sum distinct GPU processes in the same container.
-- Stable releases now require a matching changelog entry and prepend it to the generated GitHub release notes.
-- Helm chart updates now include the exporter release notes in the chart changelog.
 
 ## v1.1.5 — 2026-11-26
 
