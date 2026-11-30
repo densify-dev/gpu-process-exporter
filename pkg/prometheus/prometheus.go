@@ -232,8 +232,7 @@ func (gmp *GpuMetricsProvider) SetMemoryValues(
 		SetValue(gmp.MemoryBytes, perDeviceLabels, memoryBytes)
 		SetValue(gmp.MemoryFootprint, perDeviceLabels, memoryFootprint)
 	} else {
-		gmp.MemoryBytes.DeleteLabelValues(perDeviceLabels...)
-		gmp.MemoryFootprint.DeleteLabelValues(perDeviceLabels...)
+		gmp.deleteMemoryUsage(perDeviceLabels)
 	}
 	gmp.setValueConditionalUnlessFingerprinted(
 		gmp.ProtectedMemoryBytes,
@@ -242,6 +241,19 @@ func (gmp *GpuMetricsProvider) SetMemoryValues(
 		protectedMemoryBytes,
 		PositiveValue,
 	)
+}
+
+func (gmp *GpuMetricsProvider) DeleteMemoryUsage(labels []string, fingerprint uint64) {
+	gmp.zeroedMu.Lock()
+	defer gmp.zeroedMu.Unlock()
+	if !gmp.zeroedPerDevice[fingerprint] {
+		gmp.deleteMemoryUsage(labels)
+	}
+}
+
+func (gmp *GpuMetricsProvider) deleteMemoryUsage(labels []string) {
+	gmp.MemoryBytes.DeleteLabelValues(labels...)
+	gmp.MemoryFootprint.DeleteLabelValues(labels...)
 }
 
 func (gmp *GpuMetricsProvider) deleteZeroedPerDevice(fingerprint uint64) {

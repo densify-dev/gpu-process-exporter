@@ -213,7 +213,10 @@ func TestGetRunningProcessMemoryIncludesGraphicsOnlyProcesses(t *testing.T) {
 		},
 	}
 
-	got := getRunningProcessMemory(device)
+	got, complete := getRunningProcessMemory(device)
+	if !complete {
+		t.Fatal("successful process lists should be complete")
+	}
 
 	if len(got) != 2 {
 		t.Fatalf("len(got) = %d, want 2: %+v", len(got), got)
@@ -245,7 +248,7 @@ func TestGetRunningProcessMemoryDeduplicatesComputeAndGraphicsProcesses(t *testi
 		},
 	}
 
-	got := getRunningProcessMemory(device)
+	got, _ := getRunningProcessMemory(device)
 
 	want := map[uint32]uint64{41: 256, 42: math.MaxUint64, 43: 0, 44: 0}
 	if !reflect.DeepEqual(got, want) {
@@ -276,6 +279,7 @@ func TestCollectReportsCapacityAndCompleteContainerMemory(t *testing.T) {
 	}
 
 	var processes []nvmlapi.ProcessInfo
+	graphicsStatus := nvmlapi.SUCCESS
 	var samples []nvmlapi.ProcessUtilizationSample
 	info := &model.DeviceInfo{
 		Uuid: uuid, ModelName: testModelNameNVML, TotalMemory: 8 * model.MiB, AccountingEnabled: true,
@@ -288,7 +292,7 @@ func TestCollectReportsCapacityAndCompleteContainerMemory(t *testing.T) {
 			return processes, nvmlapi.SUCCESS
 		},
 		GetGraphicsRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
-			return nil, nvmlapi.SUCCESS
+			return nil, graphicsStatus
 		},
 		GetRunningProcessDetailListFunc: func() (nvmlapi.ProcessDetailList, nvmlapi.Return) {
 			return nvmlapi.ProcessDetailList{}, nvmlapi.ERROR_NOT_SUPPORTED
@@ -352,8 +356,33 @@ func TestCollectReportsCapacityAndCompleteContainerMemory(t *testing.T) {
 	assertGauges(gmp.MemoryBytes, 384)
 	assertGauges(gmp.MemoryFootprint, 100.0*384/float64(info.TotalMemory))
 
-	processes[1].UsedGpuMemory = math.MaxUint64
+	graphicsStatus = nvmlapi.ERROR_UNKNOWN
 	accountingCalls := len(device.GetAccountingStatsCalls())
+	collect(1, nvmlapi.SUCCESS, nvmlapi.SUCCESS)
+	assertGauges(gmp.MemoryBytes)
+	assertGauges(gmp.MemoryFootprint)
+	if got := len(device.GetAccountingStatsCalls()) - accountingCalls; got != 2 {
+		t.Fatalf("accounting queries after a failed graphics scan = %d, want 2", got)
+	}
+
+	graphicsStatus = nvmlapi.ERROR_NOT_SUPPORTED
+	collect(1, nvmlapi.SUCCESS, nvmlapi.SUCCESS)
+	assertGauges(gmp.MemoryBytes, 384)
+
+	graphicsStatus = nvmlapi.SUCCESS
+	runningProcesses := processes
+	processes = nil
+	collect(1, nvmlapi.SUCCESS, nvmlapi.SUCCESS)
+	assertGauges(gmp.MemoryBytes)
+	assertGauges(gmp.MemoryFootprint)
+	assertGauges(gmp.DeviceMemoryTotalBytes, float64(info.TotalMemory))
+
+	processes = runningProcesses
+	collect(1, nvmlapi.SUCCESS, nvmlapi.SUCCESS)
+	assertGauges(gmp.MemoryBytes, 384)
+
+	processes[1].UsedGpuMemory = math.MaxUint64
+	accountingCalls = len(device.GetAccountingStatsCalls())
 	collect(1, nvmlapi.SUCCESS, nvmlapi.SUCCESS)
 	assertGauges(gmp.MemoryBytes)
 	assertGauges(gmp.MemoryFootprint)
