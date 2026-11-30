@@ -285,9 +285,16 @@ func TestSetMemoryValuesDoesNotResurrectZeroedContainer(t *testing.T) {
 	}
 	fp := value.Fingerprint(labels)
 
-	gmp.SetMemoryValues(labels, fp, 512, 128, 25)
+	gmp.SetMemoryValues(labels, fp, 512, 128, 25, true)
 	gmp.ZeroValues([]model.LabelFingerprint{{Labels: labels, Fingerprint: fp}})
-	gmp.SetMemoryValues(labels, fp, 256, 64, 12.5)
+	memory := gmp.MemoryBytes.WithLabelValues(labels...)
+	footprint := gmp.MemoryFootprint.WithLabelValues(labels...)
+	gmp.DeleteMemoryUsage(labels, fp)
+	if gmp.MemoryBytes.WithLabelValues(labels...) != memory ||
+		gmp.MemoryFootprint.WithLabelValues(labels...) != footprint {
+		t.Fatal("reconciliation removed zeroed memory series for a finished container")
+	}
+	gmp.SetMemoryValues(labels, fp, 256, 64, 12.5, true)
 
 	for name, metric := range map[string]clientprom.Metric{
 		"MemoryBytes":          gmp.MemoryBytes.WithLabelValues(labels...),

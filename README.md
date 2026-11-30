@@ -38,7 +38,7 @@ Helm is the easiest way to use this exporter. [Get the chart here](https://githu
 
 ## Metrics
 
-Container metrics (`kubex_gpu_container_*`) use Kubernetes container labels. Per-device metrics also include GPU UUID and model. The build information metric uses its own labels, described below.
+Container metrics (`kubex_gpu_container_*`) use Kubernetes container labels. Container metrics reported per GPU also include GPU UUID and model. The device capacity and build information metrics use their own labels, described below.
 
 Container labels:
 
@@ -49,7 +49,7 @@ Container labels:
 - `container_id`
 - `gpu_allocation_type`
 
-Per-device labels add:
+Per-GPU container labels add:
 
 - `gpu_uuid`
 - `gpu_model`
@@ -61,8 +61,8 @@ Exported metrics:
 | `kubex_gpu_container_requests` | gauge | Requested GPUs or GPU fractions. |
 | `kubex_gpu_container_limits` | gauge | GPU limits or GPU fractions. |
 | `kubex_gpu_container_memory_bytes` | gauge | GPU memory used by the container on a GPU. |
-| `kubex_gpu_container_memory_total_bytes` | gauge | Total memory for the GPU. |
-| `kubex_gpu_container_memory_footprint_percent` | gauge | Container memory use as a percent of GPU memory. |
+| `kubex_gpu_container_memory_total_bytes` | gauge | Memory available to the container on the GPU. Can reflect a workload memory limit. |
+| `kubex_gpu_container_memory_footprint_percent` | gauge | Container memory use as a percent of the memory available to it on the GPU. |
 | `kubex_gpu_container_sm_utilization_percent_seconds_total` | counter | Accumulated SM utilization. |
 | `kubex_gpu_container_memory_utilization_percent_seconds_total` | counter | Accumulated memory r/w activity utilization. |
 | `kubex_gpu_container_enc_utilization_percent_seconds_total` | counter | Accumulated encoder utilization. |
@@ -76,7 +76,23 @@ Exported metrics:
 | `kubex_gpu_container_accounting_time_us` | gauge | Accounting runtime in microseconds. |
 | `kubex_gpu_container_accounting_start_time_us` | gauge | Accounting start time in microseconds since epoch. |
 | `kubex_gpu_container_accounting_is_running` | gauge | `1` if the process is still running, `0` otherwise. |
+| `kubex_gpu_device_memory_total_bytes` | gauge | Physical GPU memory capacity from NVML, with one series per GPU, including idle GPUs. Labels: `node`, `gpu_uuid`, and `gpu_model`. |
 | `kubex_gpu_process_exporter_build_info` | gauge | Exporter build information, with a constant value of `1`. Uses only the build labels below, not container or per-device labels. |
+
+### Fraction of physical GPU memory
+
+Join container usage to physical GPU capacity to get a fraction that keeps its meaning when a workload resizes:
+
+```promql
+kubex_gpu_container_memory_bytes
+  / on (node, gpu_uuid) group_left
+    kubex_gpu_device_memory_total_bytes
+```
+
+Container memory usage and footprint series can be absent for two reasons: no GPU process was observed for the container on that GPU, or the exporter could not measure the container's full GPU memory usage. Prometheus percentiles skip missing samples, so idle gaps can raise a percentile compared with recording those periods as zero. Avoid filling all gaps with zero because that also hides collection failures.
+
+This exporter provides the capacity gauge because DCGM Exporter added its 
+`DCGM_FI_DEV_FB_CAPACITY_BYTES` to be collected by default only in a [recent release](https://github.com/NVIDIA/dcgm-exporter/releases/tag/4.9.0), and as DCGM exporter is part of the infrastructure there's no guarantee this metric is available.
 
 ### Build information labels
 

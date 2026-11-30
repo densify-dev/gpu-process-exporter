@@ -30,6 +30,9 @@ class HelmChartReleaseTest(unittest.TestCase):
             "| `image.tag` | required | Exporter image tag. |  |\n"
             "| `image.pullPolicy` | | Pull policy. | `Always` |\n"
         )
+        self.changelog_header = "# Changelog\n\nChart release history.\n\n"
+        self.changelog_history = "## [1.1.9] - 2026-11-26\n\n### Changed\n- Previous release\n"
+        (self.chart / "CHANGELOG.md").write_text(self.changelog_header + self.changelog_history)
         self.git("init", "--quiet", "-b", "master")
         self.git("config", "user.name", "Test")
         self.git("config", "user.email", "test@example.com")
@@ -68,6 +71,7 @@ else:
         self.env = os.environ | {
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "TAG": "1.2.3",
+            "RELEASE_NOTES": "### Added\n\n- New metric\n- Preserve literal `\\n` in notes",
             "GH_TOKEN": "test",
             "APP_SLUG": "test-app",
             "CHARTS_REPO": "test/helm-charts",
@@ -104,6 +108,16 @@ else:
             (chart / "README.md").read_text(),
         )
         self.assertIn("| `image.pullPolicy` | | Pull policy. | `Always` |", (chart / "README.md").read_text())
+        changelog = (chart / "CHANGELOG.md").read_text()
+        self.assertTrue(changelog.startswith(self.changelog_header + "## [1.1.10] - "))
+        self.assertIn("- Updated gpu-process-exporter image to 1.2.3\n", changelog)
+        self.assertTrue(changelog.endswith(
+            f"### Exporter release notes\n\n{self.env['RELEASE_NOTES']}\n\n---\n\n{self.changelog_history}"
+        ))
+        self.assertIn(
+            "charts/gpu-process-exporter/CHANGELOG.md",
+            self.git("diff", "--name-only", "master", "update/gpu-process-exporter-1.2.3").splitlines(),
+        )
         pr = json.loads((self.root / "pr.json").read_text())
         self.assertEqual(pr["args"][:2], ["pr", "create"])
         self.assertIn("--base", pr["args"])
@@ -119,6 +133,7 @@ else:
         chart = self.run_update()
         self.assertIn("version: 1.1.10\n", (chart / "Chart.yaml").read_text())
         self.assertIn("tag. | `1.2.3` |", (chart / "README.md").read_text())
+        self.assertEqual((chart / "CHANGELOG.md").read_text().count("## [1.1.10]"), 1)
         pr = json.loads((self.root / "pr.json").read_text())
         self.assertEqual(pr["args"][:3], ["pr", "edit", "42"])
 

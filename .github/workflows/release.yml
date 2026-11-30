@@ -27,6 +27,7 @@ jobs:
   publish:
     outputs:
       stable: ${{ steps.version.outputs.stable }}
+      release_notes: ${{ steps.changelog.outputs.notes }}
     runs-on: ubuntu-latest
     environment: dockerhub
     if: github.event_name == 'push' || github.event.inputs.approved == 'APPROVED'
@@ -34,12 +35,14 @@ jobs:
       - name: Resolve version
         id: version
         shell: bash
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           if [ "${{ github.event_name }}" = "push" ]; then
             version="${GITHUB_REF_NAME}"
           else
-            version="${{ github.event.inputs.version }}"
+            version="${REQUESTED_VERSION}"
           fi
           case "${version}" in
             vv*) echo "Version must not have multiple leading v characters." >&2; exit 1 ;;
@@ -62,15 +65,61 @@ jobs:
           else
             stable=false
           fi
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
-          echo "image_tag=${image_tag}" >> "$GITHUB_OUTPUT"
-          echo "stable=${stable}" >> "$GITHUB_OUTPUT"
-          echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=${version}"
+            echo "image_tag=${image_tag}"
+            echo "stable=${stable}"
+            echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } >> "$GITHUB_OUTPUT"
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.version.outputs.version }}
           fetch-depth: 0
+      - name: Check stable release changelog
+        id: changelog
+        if: steps.version.outputs.stable == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if ! notes=$(awk -v version="$VERSION" '
+            BEGIN {
+              release_url = ENVIRON["GITHUB_SERVER_URL"] "/" ENVIRON["GITHUB_REPOSITORY"] "/releases/tag/" version
+              self_link = "### [GitHub release notes](" release_url ")"
+            }
+            !comment && /^##[[:space:]]/ {
+              if (found || $2 != version) exit
+              found = 1
+              next
+            }
+            {
+              if (found && $0 != self_link) print
+              line = $0
+              if (comment) {
+                end = index(line, "-->")
+                if (!end) next
+                line = substr(line, end + 3)
+                comment = 0
+              }
+              while (start = index(line, "<!--")) {
+                tail = substr(line, start + 4)
+                end = index(tail, "-->")
+                line = substr(line, 1, start - 1)
+                if (!end) {
+                  comment = 1
+                  break
+                }
+                line = line substr(tail, end + 3)
+              }
+              if (found && line !~ /^[[:space:]]*#/ && line !~ /^[[:space:]*+_-]*$/) has_notes = 1
+            }
+            END { if (!has_notes) exit 1 }
+          ' CHANGELOG.md); then
+            echo "::error file=CHANGELOG.md::Update CHANGELOG.md with a non-empty top section for ${VERSION}."
+            exit 1
+          fi
+          delimiter=$(cat /proc/sys/kernel/random/uuid)
+          printf 'notes<<%s\n%s\n%s\n' "$delimiter" "$notes" "$delimiter" >> "$GITHUB_OUTPUT"
       - name: Resolve source revision
         id: source
         run: echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -96,9 +145,9 @@ jobs:
           go install golang.org/x/vuln/cmd/govulncheck@v1.7.0
           go install github.com/zricethezav/gitleaks/v8@v8.30.1
       - name: Vulnerability scan
-        run: $(go env GOPATH)/bin/govulncheck ./...
+        run: '"$(go env GOPATH)/bin/govulncheck" ./...'
       - name: Secret scan
-        run: $(go env GOPATH)/bin/gitleaks git --redact --verbose --report-format=json --report-path=gitleaks-report.json .
+        run: '"$(go env GOPATH)/bin/gitleaks" git --redact --verbose --report-format=json --report-path=gitleaks-report.json .'
       - name: Set up QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - name: Set up Buildx
@@ -182,7 +231,7 @@ jobs:
           upload-artifact: true
           upload-release-assets: false
       - name: Log in to Docker Hub
-        if: always()
+        if: always() && (steps.version.outputs.stable != 'true' || steps.changelog.outcome == 'success')
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: docker.io
@@ -211,7 +260,7 @@ jobs:
           exit-code: true
           sarif-file: docker-scout-image-arm64.sarif
       - name: Upload private scan reports
-        if: always()
+        if: always() && (steps.version.outputs.stable != 'true' || steps.changelog.outcome == 'success')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: private-scan-reports
@@ -253,12 +302,13 @@ jobs:
           repositories: helm-charts
           permission-contents: write
           permission-pull-requests: write
-      - name: Open helm-charts PR to update the GPU process exporter image tag
+      - name: Open helm-charts PR to update the image tag and chart changelog
         if: ${{ !cancelled() && steps.app_token.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ steps.app_token.outputs.token }}
           APP_SLUG: ${{ steps.app_token.outputs.app-slug }}
           TAG: ${{ steps.version.outputs.image_tag }}
+          RELEASE_NOTES: ${{ steps.changelog.outputs.notes }}
           CHARTS_REPO: densify-dev/helm-charts
           CHART_DIR: charts/gpu-process-exporter
         run: bash .github/scripts/update-helm-chart-tag.sh
@@ -275,9 +325,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
+          RELEASE_NOTES: ${{ needs.publish.outputs.release_notes }}
         run: |
           if gh release view "${TAG}" >/dev/null 2>&1; then
             echo "Release ${TAG} already exists; leaving it unchanged."
           else
-            gh release create "${TAG}" --verify-tag --generate-notes
+            gh release create "${TAG}" --verify-tag --notes "${RELEASE_NOTES}" --generate-notes
           fi

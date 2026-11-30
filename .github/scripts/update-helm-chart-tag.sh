@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Open or update a helm-charts PR for a stable GPU process exporter release.
-# Required environment: TAG, GH_TOKEN, APP_SLUG, CHARTS_REPO, CHART_DIR,
+# Required environment: TAG, RELEASE_NOTES, GH_TOKEN, APP_SLUG, CHARTS_REPO, CHART_DIR,
 # RUNNER_TEMP, GITHUB_REPOSITORY, GITHUB_SERVER_URL, GITHUB_RUN_ID.
 set -euo pipefail
 
 : "${TAG:?TAG must be set}"
+: "${RELEASE_NOTES:?RELEASE_NOTES must be set}"
 : "${GH_TOKEN:?GH_TOKEN must be set}"
 : "${APP_SLUG:?APP_SLUG must be set}"
 : "${CHARTS_REPO:?CHARTS_REPO must be set}"
@@ -56,8 +57,22 @@ next_version="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((10#${BASH_REMATCH[3]} + 1
 sed -i -E "s/^version: .*/version: ${next_version}/" Chart.yaml
 grep -Fxq "version: ${next_version}" Chart.yaml
 
+if ! changelog="$(awk -v version="${next_version}" -v tag="${TAG}" -v date="$(date -u +%F)" '
+  /^## \[/ && !inserted {
+    printf "## [%s] - %s\n\n### Changed\n- Updated gpu-process-exporter image to %s\n\n", version, date, tag
+    printf "### Exporter release notes\n\n%s\n\n---\n\n", ENVIRON["RELEASE_NOTES"]
+    inserted = 1
+  }
+  { print }
+  END { if (!inserted) exit 1 }
+' CHANGELOG.md)"; then
+  echo "::error::Could not insert the release entry in ${CHART_DIR}/CHANGELOG.md."
+  exit 1
+fi
+printf '%s\n' "${changelog}" > CHANGELOG.md
+
 changed="$(git diff --name-only | sort | tr '\n' ' ')"
-expected="${CHART_DIR}/Chart.yaml ${CHART_DIR}/README.md ${CHART_DIR}/values.yaml "
+expected="${CHART_DIR}/CHANGELOG.md ${CHART_DIR}/Chart.yaml ${CHART_DIR}/README.md ${CHART_DIR}/values.yaml "
 if [[ "${changed}" != "${expected}" ]]; then
   echo "::error::unexpected file set changed: ${changed}"
   exit 1
@@ -78,6 +93,7 @@ trap 'rm -f "${body_file}"' EXIT
   echo "Changes:"
   echo "- Set \`image.tag\` to \`${TAG}\` in values.yaml and the README.md defaults table"
   echo "- Bumped gpu-process-exporter chart to ${next_version}"
+  echo "- Added exporter release notes to the chart CHANGELOG.md"
   echo
   echo "Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
 } > "${body_file}"

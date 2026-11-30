@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"math"
 	"sort"
 	"time"
 	"unsafe"
@@ -24,6 +25,7 @@ type MetricsCollector struct {
 	gmp                              *prometheus.GpuMetricsProvider
 	cfg                              *config.Config
 	devices                          map[string]*model.DeviceInfo
+	reportedMemory                   map[uint64][]string
 	utilizationLastSeenByGpu         map[string]uint64
 	extendedUtilizationLastSeenByGpu map[string]uint64
 	defaultUtilSampleInterval        float64
@@ -69,32 +71,41 @@ func (mc *MetricsCollector) Run(ctx context.Context) (err error) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			mc.collect()
+			mc.collect(nvml.DeviceGetCount, nvml.DeviceGetHandleByIndex)
 		}
 	}
 }
 
-func (mc *MetricsCollector) collect() {
+func (mc *MetricsCollector) collect(
+	getDeviceCount func() (int, nvml.Return),
+	getDeviceByIndex func(int) (nvml.Device, nvml.Return),
+) {
 	currentMetrics := make(map[model.GpuContainerKey]map[string]*model.GpuContainerMetrics)
 
-	deviceCount, ret := nvml.DeviceGetCount()
+	deviceCount, ret := getDeviceCount()
 	if ret != nvml.SUCCESS {
 		log.Printf("nvml: get device count failed: %s", nvml.ErrorString(ret))
+		mc.reportMetrics(nil)
 		return
 	}
 
+	seen := make(map[string]bool, deviceCount)
+	enumerationComplete := true
 	for i := 0; i < deviceCount; i++ {
-		device, ret := nvml.DeviceGetHandleByIndex(i)
+		device, ret := getDeviceByIndex(i)
 		if ret != nvml.SUCCESS {
 			log.Printf("nvml: get device handle for index %d failed: %s", i, nvml.ErrorString(ret))
+			enumerationComplete = false
 			continue
 		}
 
 		uuid, ret := device.GetUUID()
 		if ret != nvml.SUCCESS || uuid == value.Empty {
 			log.Printf("nvml: get uuid for device index %d failed: %s", i, nvml.ErrorString(ret))
+			enumerationComplete = false
 			continue
 		}
+		seen[uuid] = true
 
 		info, ok := mc.devices[uuid]
 		if !ok {
@@ -129,44 +140,73 @@ func (mc *MetricsCollector) collect() {
 			mc.devices[uuid] = info
 		}
 
-		processDetailMap := mc.getProcessDetailMap(device)
-		accountingStatsMap := make(map[uint32]nvml.AccountingStats)
-		accountingStatsKnown := make(map[uint32]bool)
-		enrichedPids := make(map[uint32]bool)
+		mc.collectDevice(device, info, currentMetrics)
+	}
 
-		for pid, usedGpuMemory := range getRunningProcessMemory(device) {
-			gpuMetrics, ok := mc.getOrCreateGpuMetrics(currentMetrics, uuid, pid)
-			if !ok {
+	if enumerationComplete {
+		for uuid, info := range mc.devices {
+			if seen[uuid] {
 				continue
 			}
-			gpuMetrics.MemoryBytes = usedGpuMemory
-			gpuMetrics.MemoryTotalBytes = info.TotalMemory
-			if !enrichedPids[pid] {
-				mc.enrichGpuMetrics(
-					gpuMetrics,
-					info,
-					device,
-					pid,
-					processDetailMap,
-					accountingStatsMap,
-					accountingStatsKnown,
-				)
-				enrichedPids[pid] = true
-			}
+			mc.gmp.DeviceMemoryTotalBytes.DeleteLabelValues(mc.cfg.NodeName, uuid, info.ModelName)
+			delete(mc.devices, uuid)
+			delete(mc.utilizationLastSeenByGpu, uuid)
+			delete(mc.extendedUtilizationLastSeenByGpu, uuid)
 		}
-		mc.collectUtilization(
-			uuid,
-			device,
-			info,
-			currentMetrics,
-			processDetailMap,
-			accountingStatsMap,
-			enrichedPids,
-			accountingStatsKnown,
-		)
 	}
 
 	mc.reportMetrics(currentMetrics)
+}
+
+func (mc *MetricsCollector) collectDevice(
+	device nvml.Device,
+	info *model.DeviceInfo,
+	currentMetrics map[model.GpuContainerKey]map[string]*model.GpuContainerMetrics,
+) {
+	prometheus.SetValue(
+		mc.gmp.DeviceMemoryTotalBytes,
+		[]string{mc.cfg.NodeName, info.Uuid, info.ModelName},
+		float64(info.TotalMemory),
+	)
+
+	processDetailMap := mc.getProcessDetailMap(device)
+	accountingStatsMap := make(map[uint32]nvml.AccountingStats)
+	accountingStatsKnown := make(map[uint32]bool)
+	enrichedPids := make(map[uint32]bool)
+
+	processMemory, complete := getRunningProcessMemory(device)
+	for pid, usedGpuMemory := range processMemory {
+		gpuMetrics, ok := mc.getOrCreateGpuMetrics(currentMetrics, info.Uuid, pid)
+		if !ok {
+			continue
+		}
+		gpuMetrics.MemorySampled = true
+		if !complete || usedGpuMemory == math.MaxUint64 {
+			gpuMetrics.MemoryIncomplete = true
+		} else {
+			gpuMetrics.MemoryBytes += usedGpuMemory
+		}
+		mc.enrichGpuMetrics(
+			gpuMetrics,
+			info,
+			device,
+			pid,
+			processDetailMap,
+			accountingStatsMap,
+			accountingStatsKnown,
+		)
+		enrichedPids[pid] = true
+	}
+	mc.collectUtilization(
+		info.Uuid,
+		device,
+		info,
+		currentMetrics,
+		processDetailMap,
+		accountingStatsMap,
+		enrichedPids,
+		accountingStatsKnown,
+	)
 }
 
 func (mc *MetricsCollector) getOrCreateGpuMetrics(
@@ -280,20 +320,29 @@ func (mc *MetricsCollector) collectUtilization(
 	}
 }
 
-func getRunningProcessMemory(device nvml.Device) map[uint32]uint64 {
+func getRunningProcessMemory(device nvml.Device) (map[uint32]uint64, bool) {
 	processMemory := make(map[uint32]uint64)
-	if processes, ret := device.GetComputeRunningProcesses(); ret == nvml.SUCCESS {
-		addRunningProcessMemory(processMemory, processes)
+	compute, computeStatus := device.GetComputeRunningProcesses()
+	if computeStatus == nvml.SUCCESS {
+		addRunningProcessMemory(processMemory, compute)
 	}
-	if processes, ret := device.GetGraphicsRunningProcesses(); ret == nvml.SUCCESS {
-		addRunningProcessMemory(processMemory, processes)
+	graphics, graphicsStatus := device.GetGraphicsRunningProcesses()
+	if graphicsStatus == nvml.SUCCESS {
+		addRunningProcessMemory(processMemory, graphics)
 	}
-	return processMemory
+	// An unsupported query need not block the other source, but at least one must succeed.
+	complete := (computeStatus == nvml.SUCCESS && graphicsStatus == nvml.ERROR_NOT_SUPPORTED) ||
+		(graphicsStatus == nvml.SUCCESS && computeStatus == nvml.ERROR_NOT_SUPPORTED) ||
+		(computeStatus == nvml.SUCCESS && graphicsStatus == nvml.SUCCESS)
+	return processMemory, complete
 }
 
 func addRunningProcessMemory(processMemory map[uint32]uint64, processes []nvml.ProcessInfo) {
 	for _, proc := range processes {
-		if proc.UsedGpuMemory > processMemory[proc.Pid] {
+		previous, seen := processMemory[proc.Pid]
+		// Keep unknown PIDs, but prefer a valid reading from either process list.
+		if !seen || previous == math.MaxUint64 ||
+			(proc.UsedGpuMemory != math.MaxUint64 && proc.UsedGpuMemory > previous) {
 			processMemory[proc.Pid] = proc.UsedGpuMemory
 		}
 	}
@@ -445,6 +494,7 @@ func (mc *MetricsCollector) getProcessDetailMap(device nvml.Device) map[uint32]n
 func (mc *MetricsCollector) reportMetrics(
 	currentMetrics map[model.GpuContainerKey]map[string]*model.GpuContainerMetrics,
 ) {
+	reportedMemory := make(map[uint64][]string, len(mc.reportedMemory))
 	for gck, perContainerMetrics := range currentMetrics {
 		for uuid, perDeviceMetrics := range perContainerMetrics {
 			devInfo := mc.devices[uuid]
@@ -461,10 +511,7 @@ func (mc *MetricsCollector) reportMetrics(
 
 			var totalMemory float64
 			if calculatedValues == nil {
-				totalMemory = float64(perDeviceMetrics.MemoryTotalBytes)
-				if totalMemory == 0 {
-					totalMemory = float64(devInfo.TotalMemory)
-				}
+				totalMemory = float64(devInfo.TotalMemory)
 			} else {
 				prometheus.SetValue(mc.gmp.Requests, containerLabels, calculatedValues.Requests)
 				prometheus.SetValue(mc.gmp.Limits, containerLabels, calculatedValues.Limits)
@@ -473,13 +520,19 @@ func (mc *MetricsCollector) reportMetrics(
 			prometheus.SetValue(mc.gmp.MemoryTotalBytes, perDeviceLabels, totalMemory)
 			memory := float64(perDeviceMetrics.MemoryBytes)
 			memoryFootprint := 100.0 * memory / totalMemory
+			memoryKnown := perDeviceMetrics.MemorySampled && !perDeviceMetrics.MemoryIncomplete
 			mc.gmp.SetMemoryValues(
 				perDeviceLabels,
 				fingerprint,
 				memory,
 				float64(perDeviceMetrics.ProtectedMemoryBytes),
 				memoryFootprint,
+				memoryKnown,
 			)
+			delete(mc.reportedMemory, fingerprint)
+			if memoryKnown {
+				reportedMemory[fingerprint] = perDeviceLabels
+			}
 			_ = prometheus.AddValueConditional(
 				mc.gmp.SmUtil,
 				perDeviceLabels,
@@ -535,4 +588,8 @@ func (mc *MetricsCollector) reportMetrics(
 			}
 		}
 	}
+	for fingerprint, labels := range mc.reportedMemory {
+		mc.gmp.DeleteMemoryUsage(labels, fingerprint)
+	}
+	mc.reportedMemory = reportedMemory
 }

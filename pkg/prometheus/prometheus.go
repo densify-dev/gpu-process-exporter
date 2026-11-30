@@ -45,6 +45,7 @@ const (
 	MetricLimitsName                   = "kubex_gpu_container_limits"
 	MetricMemoryBytesName              = "kubex_gpu_container_memory_bytes"
 	MetricMemoryTotalBytesName         = "kubex_gpu_container_memory_total_bytes"
+	MetricDeviceMemoryTotalBytesName   = "kubex_gpu_device_memory_total_bytes"
 	MetricMemoryFootprintName          = "kubex_gpu_container_memory_footprint_percent"
 	MetricSmUtilName                   = "kubex_gpu_container_sm_utilization_percent_seconds_total"
 	MetricMemoryUtilName               = "kubex_gpu_container_memory_utilization_percent_seconds_total"
@@ -66,6 +67,7 @@ type GpuMetricsProvider struct {
 	Limits                   *prometheus.GaugeVec
 	MemoryBytes              *prometheus.GaugeVec
 	MemoryTotalBytes         *prometheus.GaugeVec
+	DeviceMemoryTotalBytes   *prometheus.GaugeVec
 	MemoryFootprint          *prometheus.GaugeVec
 	SmUtil                   *prometheus.CounterVec
 	MemoryUtil               *prometheus.CounterVec
@@ -104,10 +106,15 @@ func NewGpuMetricsProvider() *GpuMetricsProvider {
 	perDeviceLabels = append(perDeviceLabels, LabelGpuUuid, LabelGpuModel)
 	protectedMemoryBytes := newGaugeVec(MetricProtectedMemoryBytesName, MetricHelpBytes, perDeviceLabels)
 	return &GpuMetricsProvider{
-		Requests:                 newGaugeVec(MetricRequestsName, MetricHelpNumberGpus, containerLabels),
-		Limits:                   newGaugeVec(MetricLimitsName, MetricHelpNumberGpus, containerLabels),
-		MemoryBytes:              newGaugeVec(MetricMemoryBytesName, MetricHelpBytes, perDeviceLabels),
-		MemoryTotalBytes:         newGaugeVec(MetricMemoryTotalBytesName, MetricHelpBytes, perDeviceLabels),
+		Requests:         newGaugeVec(MetricRequestsName, MetricHelpNumberGpus, containerLabels),
+		Limits:           newGaugeVec(MetricLimitsName, MetricHelpNumberGpus, containerLabels),
+		MemoryBytes:      newGaugeVec(MetricMemoryBytesName, MetricHelpBytes, perDeviceLabels),
+		MemoryTotalBytes: newGaugeVec(MetricMemoryTotalBytesName, MetricHelpBytes, perDeviceLabels),
+		DeviceMemoryTotalBytes: newGaugeVec(
+			MetricDeviceMemoryTotalBytesName,
+			"Total physical GPU memory in bytes",
+			[]string{LabelNode, LabelGpuUuid, LabelGpuModel},
+		),
 		MemoryFootprint:          newGaugeVec(MetricMemoryFootprintName, MetricHelpPercent, perDeviceLabels),
 		SmUtil:                   newCounterVec(MetricSmUtilName, MetricHelpUtilizationCumulative, perDeviceLabels),
 		MemoryUtil:               newCounterVec(MetricMemoryUtilName, MetricHelpUtilizationCumulative, perDeviceLabels),
@@ -211,6 +218,7 @@ func (gmp *GpuMetricsProvider) SetMemoryValues(
 	perDeviceLabels []string,
 	fingerprint uint64,
 	memoryBytes, protectedMemoryBytes, memoryFootprint float64,
+	memoryKnown bool,
 ) {
 	if gmp == nil {
 		return
@@ -220,7 +228,12 @@ func (gmp *GpuMetricsProvider) SetMemoryValues(
 	if gmp.zeroedPerDevice[fingerprint] {
 		return
 	}
-	SetValue(gmp.MemoryBytes, perDeviceLabels, memoryBytes)
+	if memoryKnown {
+		SetValue(gmp.MemoryBytes, perDeviceLabels, memoryBytes)
+		SetValue(gmp.MemoryFootprint, perDeviceLabels, memoryFootprint)
+	} else {
+		gmp.deleteMemoryUsage(perDeviceLabels)
+	}
 	gmp.setValueConditionalUnlessFingerprinted(
 		gmp.ProtectedMemoryBytes,
 		perDeviceLabels,
@@ -228,7 +241,19 @@ func (gmp *GpuMetricsProvider) SetMemoryValues(
 		protectedMemoryBytes,
 		PositiveValue,
 	)
-	SetValue(gmp.MemoryFootprint, perDeviceLabels, memoryFootprint)
+}
+
+func (gmp *GpuMetricsProvider) DeleteMemoryUsage(labels []string, fingerprint uint64) {
+	gmp.zeroedMu.Lock()
+	defer gmp.zeroedMu.Unlock()
+	if !gmp.zeroedPerDevice[fingerprint] {
+		gmp.deleteMemoryUsage(labels)
+	}
+}
+
+func (gmp *GpuMetricsProvider) deleteMemoryUsage(labels []string) {
+	gmp.MemoryBytes.DeleteLabelValues(labels...)
+	gmp.MemoryFootprint.DeleteLabelValues(labels...)
 }
 
 func (gmp *GpuMetricsProvider) deleteZeroedPerDevice(fingerprint uint64) {
