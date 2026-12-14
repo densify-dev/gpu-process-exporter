@@ -175,7 +175,7 @@ func (mc *MetricsCollector) collectDevice(
 	accountingStatsKnown := make(map[uint32]bool)
 	enrichedPids := make(map[uint32]bool)
 
-	processMemory, complete := getRunningProcessMemory(device)
+	processMemory, computePids, complete := getRunningProcesses(device)
 	for pid, usedGpuMemory := range processMemory {
 		gpuMetrics, ok := mc.getOrCreateGpuMetrics(currentMetrics, info.Uuid, pid)
 		if !ok {
@@ -186,6 +186,11 @@ func (mc *MetricsCollector) collectDevice(
 			gpuMetrics.MemoryIncomplete = true
 		} else {
 			gpuMetrics.MemoryBytes += usedGpuMemory
+		}
+		if computePids[pid] {
+			if _, hasDetail := processDetailMap[pid]; !hasDetail {
+				gpuMetrics.ProtectedMemoryIncomplete = true
+			}
 		}
 		mc.enrichGpuMetrics(
 			gpuMetrics,
@@ -339,10 +344,19 @@ func (mc *MetricsCollector) collectUtilization(
 }
 
 func getRunningProcessMemory(device nvml.Device) (map[uint32]uint64, bool) {
+	processMemory, _, complete := getRunningProcesses(device)
+	return processMemory, complete
+}
+
+func getRunningProcesses(device nvml.Device) (map[uint32]uint64, map[uint32]bool, bool) {
 	processMemory := make(map[uint32]uint64)
+	computePids := make(map[uint32]bool)
 	compute, computeStatus := device.GetComputeRunningProcesses()
 	if computeStatus == nvml.SUCCESS {
 		addRunningProcessMemory(processMemory, compute)
+		for _, proc := range compute {
+			computePids[proc.Pid] = true
+		}
 	}
 	graphics, graphicsStatus := device.GetGraphicsRunningProcesses()
 	if graphicsStatus == nvml.SUCCESS {
@@ -352,7 +366,7 @@ func getRunningProcessMemory(device nvml.Device) (map[uint32]uint64, bool) {
 	complete := (computeStatus == nvml.SUCCESS && graphicsStatus == nvml.ERROR_NOT_SUPPORTED) ||
 		(graphicsStatus == nvml.SUCCESS && computeStatus == nvml.ERROR_NOT_SUPPORTED) ||
 		(computeStatus == nvml.SUCCESS && graphicsStatus == nvml.SUCCESS)
-	return processMemory, complete
+	return processMemory, computePids, complete
 }
 
 func addRunningProcessMemory(processMemory map[uint32]uint64, processes []nvml.ProcessInfo) {
@@ -605,13 +619,18 @@ func (mc *MetricsCollector) reportAccountingMetrics(
 	perDeviceMetrics *model.GpuContainerMetrics,
 ) {
 	if !perDeviceMetrics.AccountingSampled {
+		mc.gmp.DeleteAccountingValues(perDeviceLabels)
 		return
 	}
 	if perDeviceMetrics.AccountingGpuUtil != math.MaxUint32 {
 		prometheus.SetValue(mc.gmp.AccountingGpuUtil, perDeviceLabels, float64(perDeviceMetrics.AccountingGpuUtil))
+	} else {
+		mc.gmp.AccountingGpuUtil.DeleteLabelValues(perDeviceLabels...)
 	}
 	if perDeviceMetrics.AccountingMemUtil != math.MaxUint32 {
 		prometheus.SetValue(mc.gmp.AccountingMemUtil, perDeviceLabels, float64(perDeviceMetrics.AccountingMemUtil))
+	} else {
+		mc.gmp.AccountingMemUtil.DeleteLabelValues(perDeviceLabels...)
 	}
 	if perDeviceMetrics.AccountingMaxMemoryBytes != math.MaxUint64 {
 		prometheus.SetValue(
@@ -619,18 +638,24 @@ func (mc *MetricsCollector) reportAccountingMetrics(
 			perDeviceLabels,
 			float64(perDeviceMetrics.AccountingMaxMemoryBytes),
 		)
+	} else {
+		mc.gmp.AccountingMaxMemoryBytes.DeleteLabelValues(perDeviceLabels...)
 	}
-	_ = prometheus.SetValueConditional(
+	if !prometheus.SetValueConditional(
 		mc.gmp.AccountingTimeUs,
 		perDeviceLabels,
 		float64(perDeviceMetrics.AccountingTimeUs),
 		prometheus.PositiveValue,
-	)
-	_ = prometheus.SetValueConditional(
+	) {
+		mc.gmp.AccountingTimeUs.DeleteLabelValues(perDeviceLabels...)
+	}
+	if !prometheus.SetValueConditional(
 		mc.gmp.AccountingStartTimeUs,
 		perDeviceLabels,
 		float64(perDeviceMetrics.AccountingStartTimeUs),
 		prometheus.PositiveValue,
-	)
+	) {
+		mc.gmp.AccountingStartTimeUs.DeleteLabelValues(perDeviceLabels...)
+	}
 	prometheus.SetValue(mc.gmp.AccountingIsRunning, perDeviceLabels, float64(perDeviceMetrics.AccountingIsRunning))
 }

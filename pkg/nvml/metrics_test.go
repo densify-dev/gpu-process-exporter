@@ -822,6 +822,7 @@ func TestCollectProtectedMemorySumsAndHandlesFailures(t *testing.T) {
 		{Pid: 31, UsedGpuMemory: 128},
 		{Pid: 32, UsedGpuMemory: 256},
 	}
+	var graphicsProcesses []nvmlapi.ProcessInfo
 	details := []nvmlapi.ProcessDetail_v1{
 		{Pid: 31, UsedGpuCcProtectedMemory: 64},
 		{Pid: 32, UsedGpuCcProtectedMemory: 128},
@@ -833,7 +834,7 @@ func TestCollectProtectedMemorySumsAndHandlesFailures(t *testing.T) {
 			return processes, nvmlapi.SUCCESS
 		},
 		GetGraphicsRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
-			return nil, nvmlapi.SUCCESS
+			return graphicsProcesses, nvmlapi.SUCCESS
 		},
 		GetRunningProcessDetailListFunc: func() (nvmlapi.ProcessDetailList, nvmlapi.Return) {
 			if detailStatus != nvmlapi.SUCCESS || len(details) == 0 {
@@ -896,8 +897,23 @@ func TestCollectProtectedMemorySumsAndHandlesFailures(t *testing.T) {
 		t.Fatalf("ProtectedMemoryBytes with unavailable reading = %v, want empty", got)
 	}
 
-	// Disappearing processes delete stale protected memory.
+	// Missing detail entry for one of two running compute PIDs must not publish a partial sum.
 	details = []nvmlapi.ProcessDetail_v1{{Pid: 31, UsedGpuCcProtectedMemory: 64}}
+	collect()
+	if got := gatherGaugeValues(t, gmp.ProtectedMemoryBytes); len(got) != 0 {
+		t.Fatalf("ProtectedMemoryBytes with missing compute PID detail = %v, want empty", got)
+	}
+
+	// A graphics-only sibling PID without a compute detail entry must not invalidate compute protected memory.
+	processes = []nvmlapi.ProcessInfo{{Pid: 31, UsedGpuMemory: 128}}
+	graphicsProcesses = []nvmlapi.ProcessInfo{{Pid: 32, UsedGpuMemory: 256}}
+	collect()
+	if got := gatherGaugeValues(t, gmp.ProtectedMemoryBytes); !reflect.DeepEqual(got, []float64{64}) {
+		t.Fatalf("ProtectedMemoryBytes with graphics-only sibling PID = %v, want [64]", got)
+	}
+
+	// Disappearing processes delete stale protected memory.
+	graphicsProcesses = nil
 	collect()
 	if got := gatherGaugeValues(t, gmp.ProtectedMemoryBytes); !reflect.DeepEqual(got, []float64{64}) {
 		t.Fatalf("ProtectedMemoryBytes = %v, want [64]", got)
@@ -988,4 +1004,50 @@ func TestCollectAccountingStatsAvailabilityAndZeroHandling(t *testing.T) {
 	}
 	collect()
 	assertAccounting("genuine zeros", []float64{0}, []float64{0}, []float64{0}, nil, []float64{123456}, []float64{0})
+
+	// Populate all 6 accounting gauges with positive readings.
+	stats = nvmlapi.AccountingStats{
+		GpuUtilization:    25,
+		MemoryUtilization: 35,
+		MaxMemoryUsage:    4096,
+		Time:              500,
+		StartTime:         123456,
+		IsRunning:         1,
+	}
+	collect()
+	assertAccounting(
+		"all positive",
+		[]float64{25},
+		[]float64{35},
+		[]float64{4096},
+		[]float64{500},
+		[]float64{123456},
+		[]float64{1},
+	)
+
+	// Success-to-unavailable transition clears stale individual gauges.
+	stats = nvmlapi.AccountingStats{
+		GpuUtilization:    math.MaxUint32,
+		MemoryUtilization: math.MaxUint32,
+		MaxMemoryUsage:    math.MaxUint64,
+		Time:              0,
+		StartTime:         0,
+		IsRunning:         1,
+	}
+	collect()
+	assertAccounting("success to unavailable", nil, nil, nil, nil, nil, []float64{1})
+
+	// Success-to-failure transition clears all stale accounting gauges.
+	stats = nvmlapi.AccountingStats{
+		GpuUtilization:    25,
+		MemoryUtilization: 35,
+		MaxMemoryUsage:    4096,
+		Time:              500,
+		StartTime:         123456,
+		IsRunning:         1,
+	}
+	collect()
+	statsStatus = nvmlapi.ERROR_NOT_FOUND
+	collect()
+	assertAccounting("success to failure", nil, nil, nil, nil, nil, nil)
 }
