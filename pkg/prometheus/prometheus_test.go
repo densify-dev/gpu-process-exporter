@@ -285,16 +285,19 @@ func TestSetMemoryValuesDoesNotResurrectZeroedContainer(t *testing.T) {
 	}
 	fp := value.Fingerprint(labels)
 
-	gmp.SetMemoryValues(labels, fp, 512, 128, 25, true)
+	gmp.SetMemoryValues(labels, fp, 512, 128, 25, true, true)
 	gmp.ZeroValues([]model.LabelFingerprint{{Labels: labels, Fingerprint: fp}})
 	memory := gmp.MemoryBytes.WithLabelValues(labels...)
 	footprint := gmp.MemoryFootprint.WithLabelValues(labels...)
+	protected := gmp.ProtectedMemoryBytes.WithLabelValues(labels...)
 	gmp.DeleteMemoryUsage(labels, fp)
+	gmp.DeleteProtectedMemoryUsage(labels, fp)
 	if gmp.MemoryBytes.WithLabelValues(labels...) != memory ||
-		gmp.MemoryFootprint.WithLabelValues(labels...) != footprint {
+		gmp.MemoryFootprint.WithLabelValues(labels...) != footprint ||
+		gmp.ProtectedMemoryBytes.WithLabelValues(labels...) != protected {
 		t.Fatal("reconciliation removed zeroed memory series for a finished container")
 	}
-	gmp.SetMemoryValues(labels, fp, 256, 64, 12.5, true)
+	gmp.SetMemoryValues(labels, fp, 256, 64, 12.5, true, true)
 
 	for name, metric := range map[string]clientprom.Metric{
 		"MemoryBytes":          gmp.MemoryBytes.WithLabelValues(labels...),
@@ -304,6 +307,74 @@ func TestSetMemoryValuesDoesNotResurrectZeroedContainer(t *testing.T) {
 		if got := gaugeValue(t, metric); got != 0 {
 			t.Fatalf("%s = %v, want 0", name, got)
 		}
+	}
+}
+
+func TestSetMemoryValuesDeletesProtectedMemoryWhenUnknown(t *testing.T) {
+	perDeviceLabels := []string{
+		LabelNode,
+		LabelNamespace,
+		LabelPod,
+		LabelContainer,
+		LabelContainerId,
+		LabelGpuAllocationType,
+		LabelGpuUuid,
+		LabelGpuModel,
+	}
+	protectedMemoryBytes := clientprom.NewGaugeVec(
+		clientprom.GaugeOpts{Name: "test_unknown_protected_memory_bytes", Help: testHelpPrometheus},
+		perDeviceLabels,
+	)
+	gmp := &GpuMetricsProvider{
+		MemoryBytes:          testGaugeVec("test_unknown_memory_bytes", perDeviceLabels),
+		MemoryFootprint:      testGaugeVec("test_unknown_memory_footprint", perDeviceLabels),
+		ProtectedMemoryBytes: protectedMemoryBytes,
+		fingerprintsByGauge: map[*clientprom.GaugeVec]map[uint64]bool{
+			protectedMemoryBytes: make(map[uint64]bool),
+		},
+	}
+	labels := []string{
+		testNodeNamePrometheus,
+		testNamespacePrometheus,
+		testPodNamePrometheus,
+		testContainerNamePrometheus,
+		testContainerIDPrometheus,
+		model.K8sResource.String(),
+		testGpuUUIDPrometheus,
+		testModelNamePrometheus,
+	}
+	fp := value.Fingerprint(labels)
+	gatherCount := func(vec *clientprom.GaugeVec) int {
+		t.Helper()
+		reg := clientprom.NewRegistry()
+		reg.MustRegister(vec)
+		families, err := reg.Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		for _, family := range families {
+			count += len(family.GetMetric())
+		}
+		return count
+	}
+
+	gmp.SetMemoryValues(labels, fp, 512, 128, 25, true, true)
+	if got := gaugeValue(t, protectedMemoryBytes.WithLabelValues(labels...)); got != 128 {
+		t.Fatalf("ProtectedMemoryBytes = %v, want 128", got)
+	}
+
+	gmp.SetMemoryValues(labels, fp, 512, 0, 25, true, false)
+	if got := gatherCount(protectedMemoryBytes); got != 0 {
+		t.Fatalf("ProtectedMemoryBytes series count when unknown = %d, want 0", got)
+	}
+
+	gmp.SetMemoryValues(labels, fp, 512, 0, 25, true, true)
+	if got := gatherCount(protectedMemoryBytes); got != 1 {
+		t.Fatalf("ProtectedMemoryBytes series count after recovery = %d, want 1", got)
+	}
+	if got := gaugeValue(t, protectedMemoryBytes.WithLabelValues(labels...)); got != 0 {
+		t.Fatalf("ProtectedMemoryBytes after recovery to zero = %v, want 0", got)
 	}
 }
 

@@ -251,20 +251,25 @@ func roundUpMemoryLimitBytes(bytes uint64) float64 {
 }
 
 type GpuContainerMetrics struct {
-	MemoryBytes              uint64
-	MemorySampled            bool
-	MemoryIncomplete         bool
-	ProtectedMemoryBytes     uint64
-	SmUtil                   float64
-	EncUtil                  float64
-	DecUtil                  float64
-	MemUtil                  float64
-	OfaUtil                  float64
-	JpgUtil                  float64
-	AccountingGpuUtil        uint32
-	AccountingMemUtil        uint32
-	AccountingMaxMemoryBytes uint64
-	AccountingTimeUs         uint64
-	AccountingStartTimeUs    uint64
-	AccountingIsRunning      uint32
+	MemoryBytes               uint64
+	MemorySampled             bool
+	MemoryIncomplete          bool
+	ProtectedMemoryBytes      uint64
+	ProtectedMemorySampled    bool
+	ProtectedMemoryIncomplete bool
+	SmUtil                    float64
+	EncUtil                   float64
+	DecUtil                   float64
+	MemUtil                   float64
+	UtilSampled               bool
+	OfaUtil                   float64
+	JpgUtil                   float64
+	ExtUtilSampled            bool
+	AccountingSampled         bool
+	AccountingGpuUtil         uint32
+	AccountingMemUtil         uint32
+	AccountingMaxMemoryBytes  uint64
+	AccountingTimeUs          uint64
+	AccountingStartTimeUs     uint64
+	AccountingIsRunning       uint32
 }

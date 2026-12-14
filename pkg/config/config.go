@@ -12,28 +12,31 @@ import (
 )
 
 const (
-	NodeNameEnvVar            = "NODE_NAME"
-	HostProcMountPointEnvVar  = "HOST_PROC_MOUNT_POINT"
-	DefaultHostProcMountPoint = "/host/proc"
-	DriverPollIntervalEnvVar  = "DRIVER_POLL_INTERVAL"
-	DefaultDriverPollInterval = time.Second
-	ScrapeIntervalEnvVar      = "SCRAPE_INTERVAL"
-	DefaultScrapeInterval     = 60 * time.Second
-	ExporterEndpointEnvVar    = "EXPORTER_ENDPOINT"
-	DefaultExporterEndpoint   = "/metrics"
-	ExporterPortEnvVar        = "EXPORTER_PORT"
-	DefaultExporterPort       = uint64(9494)
-	minAllowedPort            = uint64(1024)
-	maxAllowedPort            = uint64(65535)
+	NodeNameEnvVar                    = "NODE_NAME"
+	HostProcMountPointEnvVar          = "HOST_PROC_MOUNT_POINT"
+	DefaultHostProcMountPoint         = "/host/proc"
+	DriverPollIntervalEnvVar          = "DRIVER_POLL_INTERVAL"
+	DefaultDriverPollInterval         = time.Second
+	ScrapeIntervalEnvVar              = "SCRAPE_INTERVAL"
+	DefaultScrapeInterval             = 60 * time.Second
+	ExporterEndpointEnvVar            = "EXPORTER_ENDPOINT"
+	DefaultExporterEndpoint           = "/metrics"
+	ExporterPortEnvVar                = "EXPORTER_PORT"
+	DefaultExporterPort               = uint64(9494)
+	ReportZeroMediaUtilizationEnvVar  = "REPORT_ZERO_MEDIA_UTILIZATION"
+	DefaultReportZeroMediaUtilization = false
+	minAllowedPort                    = uint64(1024)
+	maxAllowedPort                    = uint64(65535)
 )
 
 type Config struct {
-	NodeName           string
-	HostProcMountPoint string
-	DriverPollInterval time.Duration
-	ScrapeInterval     time.Duration
-	ExporterEndpoint   string
-	ExporterPort       uint64
+	NodeName                   string
+	HostProcMountPoint         string
+	DriverPollInterval         time.Duration
+	ScrapeInterval             time.Duration
+	ExporterEndpoint           string
+	ExporterPort               uint64
+	ReportZeroMediaUtilization bool
 }
 
 var config *Config
@@ -66,6 +69,11 @@ func loadConfig(provider value.Provider) (*Config, error) {
 	scrapeInterval := value.ParseValueOrDefault[time.Duration](provider, ScrapeIntervalEnvVar, DefaultScrapeInterval)
 	exporterEndpoint := value.ParseValueOrDefault[string](provider, ExporterEndpointEnvVar, DefaultExporterEndpoint)
 	exporterPort := value.ParseValueOrDefault[uint64](provider, ExporterPortEnvVar, DefaultExporterPort)
+	reportZeroMediaUtilization := value.ParseValueOrDefault[bool](
+		provider,
+		ReportZeroMediaUtilizationEnvVar,
+		DefaultReportZeroMediaUtilization,
+	)
 	if err := validateIntervals(driverPollInterval, scrapeInterval); err != nil {
 		return nil, fmt.Errorf("invalid config: %w", err)
 	}
@@ -73,12 +81,13 @@ func loadConfig(provider value.Provider) (*Config, error) {
 		return nil, fmt.Errorf("invalid config: %w", err)
 	}
 	return &Config{
-		NodeName:           nodeName,
-		HostProcMountPoint: hostProcMountPoint,
-		DriverPollInterval: driverPollInterval,
-		ScrapeInterval:     scrapeInterval,
-		ExporterEndpoint:   exporterEndpoint,
-		ExporterPort:       exporterPort,
+		NodeName:                   nodeName,
+		HostProcMountPoint:         hostProcMountPoint,
+		DriverPollInterval:         driverPollInterval,
+		ScrapeInterval:             scrapeInterval,
+		ExporterEndpoint:           exporterEndpoint,
+		ExporterPort:               exporterPort,
+		ReportZeroMediaUtilization: reportZeroMediaUtilization,
 	}, nil
 }
 

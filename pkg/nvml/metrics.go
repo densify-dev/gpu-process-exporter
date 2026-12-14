@@ -26,6 +26,7 @@ type MetricsCollector struct {
 	cfg                              *config.Config
 	devices                          map[string]*model.DeviceInfo
 	reportedMemory                   map[uint64][]string
+	reportedProtectedMemory          map[uint64][]string
 	utilizationLastSeenByGpu         map[string]uint64
 	extendedUtilizationLastSeenByGpu map[string]uint64
 	defaultUtilSampleInterval        float64
@@ -250,6 +251,7 @@ func (mc *MetricsCollector) collectUtilization(
 ) {
 	lastSeenUtilTs := mc.utilizationLastSeenByGpu[uuid]
 	utilSamples, ret := device.GetProcessUtilization(lastSeenUtilTs)
+	utilSampled := ret == nvml.SUCCESS || ret == nvml.ERROR_NOT_FOUND
 	if ret == nvml.SUCCESS && len(utilSamples) > 0 {
 		sampleGroups, maxSeenTs := groupUtilizations(utilSamples, lastSeenUtilTs)
 		previousTs := lastSeenUtilTs
@@ -286,6 +288,7 @@ func (mc *MetricsCollector) collectUtilization(
 
 	lastSeenExtUtilTs := mc.extendedUtilizationLastSeenByGpu[uuid]
 	utilizationInfos, ret := device.GetProcessesUtilizationInfo()
+	extUtilSampled := ret == nvml.SUCCESS || ret == nvml.ERROR_NOT_FOUND
 	if ret == nvml.SUCCESS && utilizationInfos.ProcessSamplesCount > 0 && utilizationInfos.ProcUtilArray != nil {
 		utilInfos := unsafe.Slice(utilizationInfos.ProcUtilArray, int(utilizationInfos.ProcessSamplesCount))
 		infoGroups, maxSeenTs := groupUtilizations(utilInfos, lastSeenExtUtilTs)
@@ -316,6 +319,21 @@ func (mc *MetricsCollector) collectUtilization(
 		}
 		if maxSeenTs > lastSeenExtUtilTs {
 			mc.extendedUtilizationLastSeenByGpu[uuid] = maxSeenTs
+		}
+	}
+
+	if utilSampled || extUtilSampled {
+		for _, perContainerMetrics := range currentMetrics {
+			gpuMetrics := perContainerMetrics[uuid]
+			if gpuMetrics == nil {
+				continue
+			}
+			if utilSampled {
+				gpuMetrics.UtilSampled = true
+			}
+			if extUtilSampled {
+				gpuMetrics.ExtUtilSampled = true
+			}
 		}
 	}
 }
@@ -453,7 +471,12 @@ func (mc *MetricsCollector) enrichGpuMetrics(
 		return
 	}
 	if detail, ok := processDetailMap[pid]; ok {
-		gpuMetrics.ProtectedMemoryBytes = detail.UsedGpuCcProtectedMemory
+		gpuMetrics.ProtectedMemorySampled = true
+		if detail.UsedGpuCcProtectedMemory == math.MaxUint64 {
+			gpuMetrics.ProtectedMemoryIncomplete = true
+		} else {
+			gpuMetrics.ProtectedMemoryBytes += detail.UsedGpuCcProtectedMemory
+		}
 	}
 	if info == nil || !info.AccountingEnabled {
 		return
@@ -471,6 +494,7 @@ func (mc *MetricsCollector) enrichGpuMetrics(
 	if !ok {
 		return
 	}
+	gpuMetrics.AccountingSampled = true
 	gpuMetrics.AccountingGpuUtil = stats.GpuUtilization
 	gpuMetrics.AccountingMemUtil = stats.MemoryUtilization
 	gpuMetrics.AccountingMaxMemoryBytes = stats.MaxMemoryUsage
@@ -495,6 +519,7 @@ func (mc *MetricsCollector) reportMetrics(
 	currentMetrics map[model.GpuContainerKey]map[string]*model.GpuContainerMetrics,
 ) {
 	reportedMemory := make(map[uint64][]string, len(mc.reportedMemory))
+	reportedProtectedMemory := make(map[uint64][]string, len(mc.reportedProtectedMemory))
 	for gck, perContainerMetrics := range currentMetrics {
 		for uuid, perDeviceMetrics := range perContainerMetrics {
 			devInfo := mc.devices[uuid]
@@ -521,6 +546,7 @@ func (mc *MetricsCollector) reportMetrics(
 			memory := float64(perDeviceMetrics.MemoryBytes)
 			memoryFootprint := 100.0 * memory / totalMemory
 			memoryKnown := perDeviceMetrics.MemorySampled && !perDeviceMetrics.MemoryIncomplete
+			protectedMemoryKnown := perDeviceMetrics.ProtectedMemorySampled && !perDeviceMetrics.ProtectedMemoryIncomplete
 			mc.gmp.SetMemoryValues(
 				perDeviceLabels,
 				fingerprint,
@@ -528,63 +554,19 @@ func (mc *MetricsCollector) reportMetrics(
 				float64(perDeviceMetrics.ProtectedMemoryBytes),
 				memoryFootprint,
 				memoryKnown,
+				protectedMemoryKnown,
 			)
 			delete(mc.reportedMemory, fingerprint)
 			if memoryKnown {
 				reportedMemory[fingerprint] = perDeviceLabels
 			}
-			_ = prometheus.AddValueConditional(
-				mc.gmp.SmUtil,
-				perDeviceLabels,
-				perDeviceMetrics.SmUtil,
-				prometheus.PositiveValue,
-			)
-			_ = prometheus.AddValueConditional(
-				mc.gmp.MemoryUtil,
-				perDeviceLabels,
-				perDeviceMetrics.MemUtil,
-				prometheus.PositiveValue,
-			)
-			_ = prometheus.AddValueConditional(
-				mc.gmp.EncUtil,
-				perDeviceLabels,
-				perDeviceMetrics.EncUtil,
-				prometheus.PositiveValue,
-			)
-			_ = prometheus.AddValueConditional(
-				mc.gmp.DecUtil,
-				perDeviceLabels,
-				perDeviceMetrics.DecUtil,
-				prometheus.PositiveValue,
-			)
-			_ = prometheus.AddValueConditional(
-				mc.gmp.OfaUtil,
-				perDeviceLabels,
-				perDeviceMetrics.OfaUtil,
-				prometheus.PositiveValue,
-			)
-			_ = prometheus.AddValueConditional(
-				mc.gmp.JpgUtil,
-				perDeviceLabels,
-				perDeviceMetrics.JpgUtil,
-				prometheus.PositiveValue,
-			)
+			delete(mc.reportedProtectedMemory, fingerprint)
+			if protectedMemoryKnown {
+				reportedProtectedMemory[fingerprint] = perDeviceLabels
+			}
+			mc.reportUtilizationMetrics(perDeviceLabels, perDeviceMetrics)
 			if devInfo.AccountingEnabled {
-				prometheus.SetValue(mc.gmp.AccountingGpuUtil, perDeviceLabels, float64(perDeviceMetrics.AccountingGpuUtil))
-				prometheus.SetValue(mc.gmp.AccountingMemUtil, perDeviceLabels, float64(perDeviceMetrics.AccountingMemUtil))
-				prometheus.SetValue(
-					mc.gmp.AccountingMaxMemoryBytes,
-					perDeviceLabels,
-					float64(perDeviceMetrics.AccountingMaxMemoryBytes),
-				)
-				_ = prometheus.SetValueConditional(
-					mc.gmp.AccountingTimeUs,
-					perDeviceLabels,
-					float64(perDeviceMetrics.AccountingTimeUs),
-					prometheus.PositiveValue,
-				)
-				prometheus.SetValue(mc.gmp.AccountingStartTimeUs, perDeviceLabels, float64(perDeviceMetrics.AccountingStartTimeUs))
-				prometheus.SetValue(mc.gmp.AccountingIsRunning, perDeviceLabels, float64(perDeviceMetrics.AccountingIsRunning))
+				mc.reportAccountingMetrics(perDeviceLabels, perDeviceMetrics)
 			}
 		}
 	}
@@ -592,4 +574,63 @@ func (mc *MetricsCollector) reportMetrics(
 		mc.gmp.DeleteMemoryUsage(labels, fingerprint)
 	}
 	mc.reportedMemory = reportedMemory
+	for fingerprint, labels := range mc.reportedProtectedMemory {
+		mc.gmp.DeleteProtectedMemoryUsage(labels, fingerprint)
+	}
+	mc.reportedProtectedMemory = reportedProtectedMemory
+}
+
+func (mc *MetricsCollector) reportUtilizationMetrics(
+	perDeviceLabels []string,
+	perDeviceMetrics *model.GpuContainerMetrics,
+) {
+	var mediaUtilCond prometheus.ValueCondition = prometheus.PositiveValue
+	if mc.cfg != nil && mc.cfg.ReportZeroMediaUtilization {
+		mediaUtilCond = nil
+	}
+	if perDeviceMetrics.UtilSampled {
+		prometheus.AddValue(mc.gmp.SmUtil, perDeviceLabels, perDeviceMetrics.SmUtil)
+		prometheus.AddValue(mc.gmp.MemoryUtil, perDeviceLabels, perDeviceMetrics.MemUtil)
+		_ = prometheus.AddValueConditional(mc.gmp.EncUtil, perDeviceLabels, perDeviceMetrics.EncUtil, mediaUtilCond)
+		_ = prometheus.AddValueConditional(mc.gmp.DecUtil, perDeviceLabels, perDeviceMetrics.DecUtil, mediaUtilCond)
+	}
+	if perDeviceMetrics.ExtUtilSampled {
+		_ = prometheus.AddValueConditional(mc.gmp.OfaUtil, perDeviceLabels, perDeviceMetrics.OfaUtil, mediaUtilCond)
+		_ = prometheus.AddValueConditional(mc.gmp.JpgUtil, perDeviceLabels, perDeviceMetrics.JpgUtil, mediaUtilCond)
+	}
+}
+
+func (mc *MetricsCollector) reportAccountingMetrics(
+	perDeviceLabels []string,
+	perDeviceMetrics *model.GpuContainerMetrics,
+) {
+	if !perDeviceMetrics.AccountingSampled {
+		return
+	}
+	if perDeviceMetrics.AccountingGpuUtil != math.MaxUint32 {
+		prometheus.SetValue(mc.gmp.AccountingGpuUtil, perDeviceLabels, float64(perDeviceMetrics.AccountingGpuUtil))
+	}
+	if perDeviceMetrics.AccountingMemUtil != math.MaxUint32 {
+		prometheus.SetValue(mc.gmp.AccountingMemUtil, perDeviceLabels, float64(perDeviceMetrics.AccountingMemUtil))
+	}
+	if perDeviceMetrics.AccountingMaxMemoryBytes != math.MaxUint64 {
+		prometheus.SetValue(
+			mc.gmp.AccountingMaxMemoryBytes,
+			perDeviceLabels,
+			float64(perDeviceMetrics.AccountingMaxMemoryBytes),
+		)
+	}
+	_ = prometheus.SetValueConditional(
+		mc.gmp.AccountingTimeUs,
+		perDeviceLabels,
+		float64(perDeviceMetrics.AccountingTimeUs),
+		prometheus.PositiveValue,
+	)
+	_ = prometheus.SetValueConditional(
+		mc.gmp.AccountingStartTimeUs,
+		perDeviceLabels,
+		float64(perDeviceMetrics.AccountingStartTimeUs),
+		prometheus.PositiveValue,
+	)
+	prometheus.SetValue(mc.gmp.AccountingIsRunning, perDeviceLabels, float64(perDeviceMetrics.AccountingIsRunning))
 }

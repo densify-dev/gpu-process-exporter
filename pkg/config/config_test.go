@@ -189,13 +189,24 @@ func TestLoadConfigReturnsErrors(t *testing.T) {
 func TestLoadConfigSuccess(t *testing.T) {
 	t.Parallel()
 
+	defaultCfg, err := loadConfig(value.MapProvider(map[string]string{
+		NodeNameEnvVar: nodeA,
+	}))
+	if err != nil {
+		t.Fatalf("loadConfig() default error = %v, want nil", err)
+	}
+	if defaultCfg.ReportZeroMediaUtilization {
+		t.Fatalf("default ReportZeroMediaUtilization = true, want false")
+	}
+
 	cfg, err := loadConfig(value.MapProvider(map[string]string{
-		NodeNameEnvVar:           nodeA,
-		HostProcMountPointEnvVar: "/proc",
-		DriverPollIntervalEnvVar: "2s",
-		ScrapeIntervalEnvVar:     "10s",
-		ExporterEndpointEnvVar:   "/custom-metrics",
-		ExporterPortEnvVar:       "9443",
+		NodeNameEnvVar:                   nodeA,
+		HostProcMountPointEnvVar:         "/proc",
+		DriverPollIntervalEnvVar:         "2s",
+		ScrapeIntervalEnvVar:             "10s",
+		ExporterEndpointEnvVar:           "/custom-metrics",
+		ExporterPortEnvVar:               "9443",
+		ReportZeroMediaUtilizationEnvVar: "TRUE",
 	}))
 	if err != nil {
 		t.Fatalf("loadConfig() error = %v, want nil", err)
@@ -205,7 +216,8 @@ func TestLoadConfigSuccess(t *testing.T) {
 		cfg.DriverPollInterval != 2*time.Second ||
 		cfg.ScrapeInterval != 10*time.Second ||
 		cfg.ExporterEndpoint != "/custom-metrics" ||
-		cfg.ExporterPort != 9443 {
+		cfg.ExporterPort != 9443 ||
+		!cfg.ReportZeroMediaUtilization {
 		t.Fatalf("loadConfig() = %+v, want configured values", cfg)
 	}
 }
