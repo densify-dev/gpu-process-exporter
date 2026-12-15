@@ -170,12 +170,33 @@ func (mc *MetricsCollector) collectDevice(
 		float64(info.TotalMemory),
 	)
 
-	processDetailMap := mc.getProcessDetailMap(device)
 	accountingStatsMap := make(map[uint32]nvml.AccountingStats)
 	accountingStatsKnown := make(map[uint32]bool)
 	enrichedPids := make(map[uint32]bool)
 
-	processMemory, computePids, complete := getRunningProcesses(device)
+	for pid, detail := range mc.getProcessDetailMap(device) {
+		gpuMetrics, ok := mc.getOrCreateGpuMetrics(currentMetrics, info.Uuid, pid)
+		if !ok {
+			continue
+		}
+		gpuMetrics.ProtectedMemorySampled = true
+		if detail.UsedGpuCcProtectedMemory == math.MaxUint64 {
+			gpuMetrics.ProtectedMemoryIncomplete = true
+		} else {
+			gpuMetrics.ProtectedMemoryBytes += detail.UsedGpuCcProtectedMemory
+		}
+		mc.enrichGpuMetrics(
+			gpuMetrics,
+			info,
+			device,
+			pid,
+			accountingStatsMap,
+			accountingStatsKnown,
+		)
+		enrichedPids[pid] = true
+	}
+
+	processMemory, complete := getRunningProcessMemory(device)
 	for pid, usedGpuMemory := range processMemory {
 		gpuMetrics, ok := mc.getOrCreateGpuMetrics(currentMetrics, info.Uuid, pid)
 		if !ok {
@@ -187,28 +208,23 @@ func (mc *MetricsCollector) collectDevice(
 		} else {
 			gpuMetrics.MemoryBytes += usedGpuMemory
 		}
-		if computePids[pid] {
-			if _, hasDetail := processDetailMap[pid]; !hasDetail {
-				gpuMetrics.ProtectedMemoryIncomplete = true
-			}
+		if !enrichedPids[pid] {
+			mc.enrichGpuMetrics(
+				gpuMetrics,
+				info,
+				device,
+				pid,
+				accountingStatsMap,
+				accountingStatsKnown,
+			)
+			enrichedPids[pid] = true
 		}
-		mc.enrichGpuMetrics(
-			gpuMetrics,
-			info,
-			device,
-			pid,
-			processDetailMap,
-			accountingStatsMap,
-			accountingStatsKnown,
-		)
-		enrichedPids[pid] = true
 	}
 	mc.collectUtilization(
 		info.Uuid,
 		device,
 		info,
 		currentMetrics,
-		processDetailMap,
 		accountingStatsMap,
 		enrichedPids,
 		accountingStatsKnown,
@@ -249,7 +265,6 @@ func (mc *MetricsCollector) collectUtilization(
 	device nvml.Device,
 	info *model.DeviceInfo,
 	currentMetrics map[model.GpuContainerKey]map[string]*model.GpuContainerMetrics,
-	processDetailMap map[uint32]nvml.ProcessDetail_v1,
 	accountingStatsMap map[uint32]nvml.AccountingStats,
 	enrichedPids map[uint32]bool,
 	accountingStatsKnown map[uint32]bool,
@@ -277,7 +292,6 @@ func (mc *MetricsCollector) collectUtilization(
 						info,
 						device,
 						sample.Pid,
-						processDetailMap,
 						accountingStatsMap,
 						accountingStatsKnown,
 					)
@@ -313,7 +327,6 @@ func (mc *MetricsCollector) collectUtilization(
 						info,
 						device,
 						utilInfo.Pid,
-						processDetailMap,
 						accountingStatsMap,
 						accountingStatsKnown,
 					)
@@ -344,19 +357,10 @@ func (mc *MetricsCollector) collectUtilization(
 }
 
 func getRunningProcessMemory(device nvml.Device) (map[uint32]uint64, bool) {
-	processMemory, _, complete := getRunningProcesses(device)
-	return processMemory, complete
-}
-
-func getRunningProcesses(device nvml.Device) (map[uint32]uint64, map[uint32]bool, bool) {
 	processMemory := make(map[uint32]uint64)
-	computePids := make(map[uint32]bool)
 	compute, computeStatus := device.GetComputeRunningProcesses()
 	if computeStatus == nvml.SUCCESS {
 		addRunningProcessMemory(processMemory, compute)
-		for _, proc := range compute {
-			computePids[proc.Pid] = true
-		}
 	}
 	graphics, graphicsStatus := device.GetGraphicsRunningProcesses()
 	if graphicsStatus == nvml.SUCCESS {
@@ -366,7 +370,7 @@ func getRunningProcesses(device nvml.Device) (map[uint32]uint64, map[uint32]bool
 	complete := (computeStatus == nvml.SUCCESS && graphicsStatus == nvml.ERROR_NOT_SUPPORTED) ||
 		(graphicsStatus == nvml.SUCCESS && computeStatus == nvml.ERROR_NOT_SUPPORTED) ||
 		(computeStatus == nvml.SUCCESS && graphicsStatus == nvml.SUCCESS)
-	return processMemory, computePids, complete
+	return processMemory, complete
 }
 
 func addRunningProcessMemory(processMemory map[uint32]uint64, processes []nvml.ProcessInfo) {
@@ -477,22 +481,10 @@ func (mc *MetricsCollector) enrichGpuMetrics(
 	info *model.DeviceInfo,
 	device nvml.Device,
 	pid uint32,
-	processDetailMap map[uint32]nvml.ProcessDetail_v1,
 	accountingStatsMap map[uint32]nvml.AccountingStats,
 	accountingStatsKnown map[uint32]bool,
 ) {
-	if gpuMetrics == nil {
-		return
-	}
-	if detail, ok := processDetailMap[pid]; ok {
-		gpuMetrics.ProtectedMemorySampled = true
-		if detail.UsedGpuCcProtectedMemory == math.MaxUint64 {
-			gpuMetrics.ProtectedMemoryIncomplete = true
-		} else {
-			gpuMetrics.ProtectedMemoryBytes += detail.UsedGpuCcProtectedMemory
-		}
-	}
-	if info == nil || !info.AccountingEnabled {
+	if gpuMetrics == nil || info == nil || !info.AccountingEnabled {
 		return
 	}
 	stats, ok := accountingStatsMap[pid]

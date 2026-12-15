@@ -100,27 +100,24 @@ func TestSampleWeightSecondsUsesDefaultForFirstSample(t *testing.T) {
 	}
 }
 
-func TestEnrichGpuMetricsSetsProtectedMemoryWithoutAccounting(t *testing.T) {
+func TestEnrichGpuMetricsSkipsWhenAccountingDisabled(t *testing.T) {
 	gpuMetrics := &model.GpuContainerMetrics{}
-	processDetailMap := map[uint32]nvmlapi.ProcessDetail_v1{
-		7: {Pid: 7, UsedGpuCcProtectedMemory: 64},
-	}
+	device := &nvmlmock.Device{}
 
 	(&MetricsCollector{}).enrichGpuMetrics(
 		gpuMetrics,
 		&model.DeviceInfo{AccountingEnabled: false},
-		&nvmlmock.Device{},
+		device,
 		7,
-		processDetailMap,
 		make(map[uint32]nvmlapi.AccountingStats),
 		make(map[uint32]bool),
 	)
 
-	if gpuMetrics.ProtectedMemoryBytes != 64 {
-		t.Fatalf("ProtectedMemoryBytes = %d, want 64", gpuMetrics.ProtectedMemoryBytes)
+	if got := len(device.GetAccountingStatsCalls()); got != 0 {
+		t.Fatalf("GetAccountingStats call count = %d, want 0", got)
 	}
-	if gpuMetrics.AccountingGpuUtil != 0 {
-		t.Fatalf("AccountingGpuUtil = %d, want 0", gpuMetrics.AccountingGpuUtil)
+	if gpuMetrics.AccountingSampled || gpuMetrics.AccountingGpuUtil != 0 {
+		t.Fatalf("unexpected accounting metrics when disabled: %+v", gpuMetrics)
 	}
 }
 
@@ -147,7 +144,6 @@ func TestEnrichGpuMetricsCachesAccountingStats(t *testing.T) {
 		&model.DeviceInfo{AccountingEnabled: true},
 		device,
 		11,
-		nil,
 		accountingStatsMap,
 		accountingStatsKnown,
 	)
@@ -156,7 +152,6 @@ func TestEnrichGpuMetricsCachesAccountingStats(t *testing.T) {
 		&model.DeviceInfo{AccountingEnabled: true},
 		device,
 		11,
-		nil,
 		accountingStatsMap,
 		accountingStatsKnown,
 	)
@@ -822,6 +817,7 @@ func TestCollectProtectedMemorySumsAndHandlesFailures(t *testing.T) {
 		{Pid: 31, UsedGpuMemory: 128},
 		{Pid: 32, UsedGpuMemory: 256},
 	}
+	computeStatus := nvmlapi.SUCCESS
 	var graphicsProcesses []nvmlapi.ProcessInfo
 	details := []nvmlapi.ProcessDetail_v1{
 		{Pid: 31, UsedGpuCcProtectedMemory: 64},
@@ -831,7 +827,7 @@ func TestCollectProtectedMemorySumsAndHandlesFailures(t *testing.T) {
 
 	device := &nvmlmock.Device{
 		GetComputeRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
-			return processes, nvmlapi.SUCCESS
+			return processes, computeStatus
 		},
 		GetGraphicsRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
 			return graphicsProcesses, nvmlapi.SUCCESS
@@ -897,28 +893,29 @@ func TestCollectProtectedMemorySumsAndHandlesFailures(t *testing.T) {
 		t.Fatalf("ProtectedMemoryBytes with unavailable reading = %v, want empty", got)
 	}
 
-	// Missing detail entry for one of two running compute PIDs must not publish a partial sum.
-	details = []nvmlapi.ProcessDetail_v1{{Pid: 31, UsedGpuCcProtectedMemory: 64}}
-	collect()
-	if got := gatherGaugeValues(t, gmp.ProtectedMemoryBytes); len(got) != 0 {
-		t.Fatalf("ProtectedMemoryBytes with missing compute PID detail = %v, want empty", got)
+	// A failed compute-process scan still aggregates all entries from a successful detail list.
+	computeStatus = nvmlapi.ERROR_UNKNOWN
+	graphicsProcesses = []nvmlapi.ProcessInfo{{Pid: 31, UsedGpuMemory: 128}}
+	details = []nvmlapi.ProcessDetail_v1{
+		{Pid: 31, UsedGpuCcProtectedMemory: 64},
+		{Pid: 32, UsedGpuCcProtectedMemory: 128},
 	}
-
-	// A graphics-only sibling PID without a compute detail entry must not invalidate compute protected memory.
-	processes = []nvmlapi.ProcessInfo{{Pid: 31, UsedGpuMemory: 128}}
-	graphicsProcesses = []nvmlapi.ProcessInfo{{Pid: 32, UsedGpuMemory: 256}}
 	collect()
-	if got := gatherGaugeValues(t, gmp.ProtectedMemoryBytes); !reflect.DeepEqual(got, []float64{64}) {
-		t.Fatalf("ProtectedMemoryBytes with graphics-only sibling PID = %v, want [64]", got)
+	if got := gatherGaugeValues(t, gmp.ProtectedMemoryBytes); !reflect.DeepEqual(got, []float64{192}) {
+		t.Fatalf("ProtectedMemoryBytes after compute scan failure = %v, want [192]", got)
 	}
 
 	// Disappearing processes delete stale protected memory.
+	computeStatus = nvmlapi.SUCCESS
 	graphicsProcesses = nil
+	processes = []nvmlapi.ProcessInfo{{Pid: 31, UsedGpuMemory: 128}}
+	details = []nvmlapi.ProcessDetail_v1{{Pid: 31, UsedGpuCcProtectedMemory: 64}}
 	collect()
 	if got := gatherGaugeValues(t, gmp.ProtectedMemoryBytes); !reflect.DeepEqual(got, []float64{64}) {
 		t.Fatalf("ProtectedMemoryBytes = %v, want [64]", got)
 	}
 	processes = nil
+	details = nil
 	collect()
 	if got := gatherGaugeValues(t, gmp.ProtectedMemoryBytes); len(got) != 0 {
 		t.Fatalf("ProtectedMemoryBytes after process exit = %v, want empty", got)
