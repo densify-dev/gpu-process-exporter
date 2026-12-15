@@ -100,27 +100,24 @@ func TestSampleWeightSecondsUsesDefaultForFirstSample(t *testing.T) {
 	}
 }
 
-func TestEnrichGpuMetricsSetsProtectedMemoryWithoutAccounting(t *testing.T) {
+func TestEnrichGpuMetricsSkipsWhenAccountingDisabled(t *testing.T) {
 	gpuMetrics := &model.GpuContainerMetrics{}
-	processDetailMap := map[uint32]nvmlapi.ProcessDetail_v1{
-		7: {Pid: 7, UsedGpuCcProtectedMemory: 64},
-	}
+	device := &nvmlmock.Device{}
 
 	(&MetricsCollector{}).enrichGpuMetrics(
 		gpuMetrics,
 		&model.DeviceInfo{AccountingEnabled: false},
-		&nvmlmock.Device{},
+		device,
 		7,
-		processDetailMap,
 		make(map[uint32]nvmlapi.AccountingStats),
 		make(map[uint32]bool),
 	)
 
-	if gpuMetrics.ProtectedMemoryBytes != 64 {
-		t.Fatalf("ProtectedMemoryBytes = %d, want 64", gpuMetrics.ProtectedMemoryBytes)
+	if got := len(device.GetAccountingStatsCalls()); got != 0 {
+		t.Fatalf("GetAccountingStats call count = %d, want 0", got)
 	}
-	if gpuMetrics.AccountingGpuUtil != 0 {
-		t.Fatalf("AccountingGpuUtil = %d, want 0", gpuMetrics.AccountingGpuUtil)
+	if gpuMetrics.AccountingSampled || gpuMetrics.AccountingGpuUtil != 0 {
+		t.Fatalf("unexpected accounting metrics when disabled: %+v", gpuMetrics)
 	}
 }
 
@@ -147,7 +144,6 @@ func TestEnrichGpuMetricsCachesAccountingStats(t *testing.T) {
 		&model.DeviceInfo{AccountingEnabled: true},
 		device,
 		11,
-		nil,
 		accountingStatsMap,
 		accountingStatsKnown,
 	)
@@ -156,7 +152,6 @@ func TestEnrichGpuMetricsCachesAccountingStats(t *testing.T) {
 		&model.DeviceInfo{AccountingEnabled: true},
 		device,
 		11,
-		nil,
 		accountingStatsMap,
 		accountingStatsKnown,
 	)
@@ -460,12 +455,16 @@ func TestReportMetricsSetsGaugesAndCounters(t *testing.T) {
 				MemoryBytes:              512,
 				MemorySampled:            true,
 				ProtectedMemoryBytes:     8,
+				ProtectedMemorySampled:   true,
 				SmUtil:                   4,
 				MemUtil:                  5,
 				EncUtil:                  6,
 				DecUtil:                  7,
+				UtilSampled:              true,
 				OfaUtil:                  8,
 				JpgUtil:                  9,
+				ExtUtilSampled:           true,
+				AccountingSampled:        true,
 				AccountingGpuUtil:        10,
 				AccountingMemUtil:        11,
 				AccountingMaxMemoryBytes: 12,
@@ -635,4 +634,417 @@ func newTestGaugeVec(name string, labels []string) *clientprom.GaugeVec {
 
 func newTestCounterVec(name string, labels []string) *clientprom.CounterVec {
 	return clientprom.NewCounterVec(clientprom.CounterOpts{Name: name, Help: testHelpNVML}, labels)
+}
+
+func gatherGaugeValues(t *testing.T, vec *clientprom.GaugeVec) []float64 {
+	t.Helper()
+	registry := clientprom.NewRegistry()
+	registry.MustRegister(vec)
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var values []float64
+	for _, family := range families {
+		for _, metric := range family.GetMetric() {
+			values = append(values, metric.GetGauge().GetValue())
+		}
+	}
+	return values
+}
+
+func gatherCounterValues(t *testing.T, vec *clientprom.CounterVec) []float64 {
+	t.Helper()
+	registry := clientprom.NewRegistry()
+	registry.MustRegister(vec)
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var values []float64
+	for _, family := range families {
+		for _, metric := range family.GetMetric() {
+			values = append(values, metric.GetCounter().GetValue())
+		}
+	}
+	return values
+}
+
+func newTestProcCollector(
+	t *testing.T,
+	reportZeroMedia bool,
+	pids []int,
+	device *nvmlmock.Device,
+) (*MetricsCollector, *gpuprom.GpuMetricsProvider) {
+	t.Helper()
+	const (
+		podUID      = "abcdef01-2345-6789-abcd-ef0123456789"
+		containerID = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		uuid        = "gpu-uuid-a"
+	)
+	cfg := &config.Config{
+		NodeName:                   testNodeNameNVML,
+		HostProcMountPoint:         t.TempDir(),
+		DriverPollInterval:         time.Second,
+		ReportZeroMediaUtilization: reportZeroMedia,
+	}
+	for _, pid := range pids {
+		procDir := filepath.Join(cfg.HostProcMountPoint, strconv.Itoa(pid))
+		if err := os.Mkdir(procDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cgroup := "0::/kubepods.slice/pod" + podUID + ".slice/cri-containerd-" + containerID + ".scope\n"
+		if err := os.WriteFile(filepath.Join(procDir, "cgroup"), []byte(cgroup), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	info := &model.DeviceInfo{
+		Uuid:              uuid,
+		ModelName:         testModelNameNVML,
+		TotalMemory:       8 * model.MiB,
+		AccountingEnabled: true,
+	}
+	device.GetUUIDFunc = func() (string, nvmlapi.Return) {
+		return uuid, nvmlapi.SUCCESS
+	}
+	store := &kube.Store{}
+	setUnexportedField(store, "mapper", process.NewMapper(cfg))
+	key := &model.GpuContainerKey{PodUid: podUID, ContainerId: containerID}
+	setUnexportedField(store, "gpuContainers", map[types.UID]map[string]*model.GpuContainer{
+		podUID: {containerID: {
+			GpuContainerKey: key,
+			NodeName:        cfg.NodeName,
+			DeviceLabels:    make(map[string]*model.DeviceModelFingerprint),
+		}},
+	})
+	gmp := newTestGpuMetricsProvider()
+	mc := NewMetricsCollector(store, cfg, gmp)
+	mc.devices[uuid] = info
+	return mc, gmp
+}
+
+func TestCollectIdleProcessUtilizationReporting(t *testing.T) {
+	tests := []struct {
+		name            string
+		reportZeroMedia bool
+		utilStatus      nvmlapi.Return
+		extUtilStatus   nvmlapi.Return
+		wantSmMem       []float64
+		wantEncDec      []float64
+		wantOfaJpg      []float64
+	}{
+		{
+			name:            "idle process with NOT_FOUND reports SM and Mem zeros only by default",
+			reportZeroMedia: false,
+			utilStatus:      nvmlapi.ERROR_NOT_FOUND,
+			extUtilStatus:   nvmlapi.ERROR_NOT_FOUND,
+			wantSmMem:       []float64{0},
+		},
+		{
+			name:            "idle process with SUCCESS empty samples reports all zeros when enabled",
+			reportZeroMedia: true,
+			utilStatus:      nvmlapi.SUCCESS,
+			extUtilStatus:   nvmlapi.ERROR_NOT_FOUND,
+			wantSmMem:       []float64{0},
+			wantEncDec:      []float64{0},
+			wantOfaJpg:      []float64{0},
+		},
+		{
+			name:            "unsupported MIG and older driver omit utilization zeros even when enabled",
+			reportZeroMedia: true,
+			utilStatus:      nvmlapi.ERROR_NOT_SUPPORTED,
+			extUtilStatus:   nvmlapi.ERROR_FUNCTION_NOT_FOUND,
+		},
+		{
+			name:            "supported base util with unsupported ext util omits only OFA and JPG",
+			reportZeroMedia: true,
+			utilStatus:      nvmlapi.ERROR_NOT_FOUND,
+			extUtilStatus:   nvmlapi.ERROR_NOT_SUPPORTED,
+			wantSmMem:       []float64{0},
+			wantEncDec:      []float64{0},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			device := &nvmlmock.Device{
+				GetComputeRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+					return []nvmlapi.ProcessInfo{{Pid: 31, UsedGpuMemory: 1024}}, nvmlapi.SUCCESS
+				},
+				GetGraphicsRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+					return nil, nvmlapi.SUCCESS
+				},
+				GetRunningProcessDetailListFunc: func() (nvmlapi.ProcessDetailList, nvmlapi.Return) {
+					return nvmlapi.ProcessDetailList{}, nvmlapi.ERROR_NOT_SUPPORTED
+				},
+				GetAccountingStatsFunc: func(uint32) (nvmlapi.AccountingStats, nvmlapi.Return) {
+					return nvmlapi.AccountingStats{}, nvmlapi.ERROR_NOT_FOUND
+				},
+				GetProcessUtilizationFunc: func(uint64) ([]nvmlapi.ProcessUtilizationSample, nvmlapi.Return) {
+					return nil, tt.utilStatus
+				},
+				GetProcessesUtilizationInfoFunc: func() (nvmlapi.ProcessesUtilizationInfo, nvmlapi.Return) {
+					return nvmlapi.ProcessesUtilizationInfo{}, tt.extUtilStatus
+				},
+			}
+			mc, gmp := newTestProcCollector(t, tt.reportZeroMedia, []int{31}, device)
+			mc.collect(
+				func() (int, nvmlapi.Return) { return 1, nvmlapi.SUCCESS },
+				func(int) (nvmlapi.Device, nvmlapi.Return) { return device, nvmlapi.SUCCESS },
+			)
+
+			for name, check := range map[string]struct {
+				vec  *clientprom.CounterVec
+				want []float64
+			}{
+				"SmUtil":     {gmp.SmUtil, tt.wantSmMem},
+				"MemoryUtil": {gmp.MemoryUtil, tt.wantSmMem},
+				"EncUtil":    {gmp.EncUtil, tt.wantEncDec},
+				"DecUtil":    {gmp.DecUtil, tt.wantEncDec},
+				"OfaUtil":    {gmp.OfaUtil, tt.wantOfaJpg},
+				"JpgUtil":    {gmp.JpgUtil, tt.wantOfaJpg},
+			} {
+				if got := gatherCounterValues(t, check.vec); !reflect.DeepEqual(got, check.want) {
+					t.Fatalf("%s = %v, want %v", name, got, check.want)
+				}
+			}
+		})
+	}
+}
+
+func TestCollectProtectedMemorySumsAndHandlesFailures(t *testing.T) {
+	processes := []nvmlapi.ProcessInfo{
+		{Pid: 31, UsedGpuMemory: 128},
+		{Pid: 32, UsedGpuMemory: 256},
+	}
+	computeStatus := nvmlapi.SUCCESS
+	var graphicsProcesses []nvmlapi.ProcessInfo
+	details := []nvmlapi.ProcessDetail_v1{
+		{Pid: 31, UsedGpuCcProtectedMemory: 64},
+		{Pid: 32, UsedGpuCcProtectedMemory: 128},
+	}
+	detailStatus := nvmlapi.SUCCESS
+
+	device := &nvmlmock.Device{
+		GetComputeRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			return processes, computeStatus
+		},
+		GetGraphicsRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			return graphicsProcesses, nvmlapi.SUCCESS
+		},
+		GetRunningProcessDetailListFunc: func() (nvmlapi.ProcessDetailList, nvmlapi.Return) {
+			if detailStatus != nvmlapi.SUCCESS || len(details) == 0 {
+				return nvmlapi.ProcessDetailList{}, detailStatus
+			}
+			return nvmlapi.ProcessDetailList{
+				NumProcArrayEntries: uint32(len(details)),
+				ProcArray:           &details[0],
+			}, nvmlapi.SUCCESS
+		},
+		GetAccountingStatsFunc: func(uint32) (nvmlapi.AccountingStats, nvmlapi.Return) {
+			return nvmlapi.AccountingStats{}, nvmlapi.ERROR_NOT_FOUND
+		},
+		GetProcessUtilizationFunc: func(uint64) ([]nvmlapi.ProcessUtilizationSample, nvmlapi.Return) {
+			return nil, nvmlapi.ERROR_NOT_FOUND
+		},
+		GetProcessesUtilizationInfoFunc: func() (nvmlapi.ProcessesUtilizationInfo, nvmlapi.Return) {
+			return nvmlapi.ProcessesUtilizationInfo{}, nvmlapi.ERROR_NOT_SUPPORTED
+		},
+	}
+	mc, gmp := newTestProcCollector(t, false, []int{31, 32}, device)
+	collect := func() {
+		t.Helper()
+		mc.collect(
+			func() (int, nvmlapi.Return) { return 1, nvmlapi.SUCCESS },
+			func(int) (nvmlapi.Device, nvmlapi.Return) { return device, nvmlapi.SUCCESS },
+		)
+	}
+
+	collect()
+	if got := gatherGaugeValues(t, gmp.ProtectedMemoryBytes); !reflect.DeepEqual(got, []float64{192}) {
+		t.Fatalf("summed ProtectedMemoryBytes = %v, want [192]", got)
+	}
+
+	// Transient detail query failure must delete instead of reporting a fake 0.
+	detailStatus = nvmlapi.ERROR_UNKNOWN
+	collect()
+	if got := gatherGaugeValues(t, gmp.ProtectedMemoryBytes); len(got) != 0 {
+		t.Fatalf("ProtectedMemoryBytes after detail failure = %v, want empty", got)
+	}
+
+	// Recovery to genuine zero reports 0 because series was previously fingerprinted.
+	detailStatus = nvmlapi.SUCCESS
+	details = []nvmlapi.ProcessDetail_v1{
+		{Pid: 31, UsedGpuCcProtectedMemory: 0},
+		{Pid: 32, UsedGpuCcProtectedMemory: 0},
+	}
+	collect()
+	if got := gatherGaugeValues(t, gmp.ProtectedMemoryBytes); !reflect.DeepEqual(got, []float64{0}) {
+		t.Fatalf("ProtectedMemoryBytes after recovery to zero = %v, want [0]", got)
+	}
+
+	// NVML_VALUE_NOT_AVAILABLE marks protected memory incomplete and deletes the series.
+	details = []nvmlapi.ProcessDetail_v1{
+		{Pid: 31, UsedGpuCcProtectedMemory: 64},
+		{Pid: 32, UsedGpuCcProtectedMemory: math.MaxUint64},
+	}
+	collect()
+	if got := gatherGaugeValues(t, gmp.ProtectedMemoryBytes); len(got) != 0 {
+		t.Fatalf("ProtectedMemoryBytes with unavailable reading = %v, want empty", got)
+	}
+
+	// A failed compute-process scan still aggregates all entries from a successful detail list.
+	computeStatus = nvmlapi.ERROR_UNKNOWN
+	graphicsProcesses = []nvmlapi.ProcessInfo{{Pid: 31, UsedGpuMemory: 128}}
+	details = []nvmlapi.ProcessDetail_v1{
+		{Pid: 31, UsedGpuCcProtectedMemory: 64},
+		{Pid: 32, UsedGpuCcProtectedMemory: 128},
+	}
+	collect()
+	if got := gatherGaugeValues(t, gmp.ProtectedMemoryBytes); !reflect.DeepEqual(got, []float64{192}) {
+		t.Fatalf("ProtectedMemoryBytes after compute scan failure = %v, want [192]", got)
+	}
+
+	// Disappearing processes delete stale protected memory.
+	computeStatus = nvmlapi.SUCCESS
+	graphicsProcesses = nil
+	processes = []nvmlapi.ProcessInfo{{Pid: 31, UsedGpuMemory: 128}}
+	details = []nvmlapi.ProcessDetail_v1{{Pid: 31, UsedGpuCcProtectedMemory: 64}}
+	collect()
+	if got := gatherGaugeValues(t, gmp.ProtectedMemoryBytes); !reflect.DeepEqual(got, []float64{64}) {
+		t.Fatalf("ProtectedMemoryBytes = %v, want [64]", got)
+	}
+	processes = nil
+	details = nil
+	collect()
+	if got := gatherGaugeValues(t, gmp.ProtectedMemoryBytes); len(got) != 0 {
+		t.Fatalf("ProtectedMemoryBytes after process exit = %v, want empty", got)
+	}
+}
+
+func TestCollectAccountingStatsAvailabilityAndZeroHandling(t *testing.T) {
+	statsStatus := nvmlapi.ERROR_NOT_FOUND
+	stats := nvmlapi.AccountingStats{}
+	device := &nvmlmock.Device{
+		GetComputeRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			return []nvmlapi.ProcessInfo{{Pid: 31, UsedGpuMemory: 128}}, nvmlapi.SUCCESS
+		},
+		GetGraphicsRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			return nil, nvmlapi.SUCCESS
+		},
+		GetRunningProcessDetailListFunc: func() (nvmlapi.ProcessDetailList, nvmlapi.Return) {
+			return nvmlapi.ProcessDetailList{}, nvmlapi.ERROR_NOT_SUPPORTED
+		},
+		GetAccountingStatsFunc: func(uint32) (nvmlapi.AccountingStats, nvmlapi.Return) {
+			return stats, statsStatus
+		},
+		GetProcessUtilizationFunc: func(uint64) ([]nvmlapi.ProcessUtilizationSample, nvmlapi.Return) {
+			return nil, nvmlapi.ERROR_NOT_FOUND
+		},
+		GetProcessesUtilizationInfoFunc: func() (nvmlapi.ProcessesUtilizationInfo, nvmlapi.Return) {
+			return nvmlapi.ProcessesUtilizationInfo{}, nvmlapi.ERROR_NOT_SUPPORTED
+		},
+	}
+	mc, gmp := newTestProcCollector(t, false, []int{31}, device)
+	collect := func() {
+		t.Helper()
+		mc.collect(
+			func() (int, nvmlapi.Return) { return 1, nvmlapi.SUCCESS },
+			func(int) (nvmlapi.Device, nvmlapi.Return) { return device, nvmlapi.SUCCESS },
+		)
+	}
+
+	assertAccounting := func(phase string, wantGpu, wantMem, wantMaxMem, wantTime, wantStart, wantRunning []float64) {
+		t.Helper()
+		for name, check := range map[string]struct {
+			vec  *clientprom.GaugeVec
+			want []float64
+		}{
+			"AccountingGpuUtil":        {gmp.AccountingGpuUtil, wantGpu},
+			"AccountingMemUtil":        {gmp.AccountingMemUtil, wantMem},
+			"AccountingMaxMemoryBytes": {gmp.AccountingMaxMemoryBytes, wantMaxMem},
+			"AccountingTimeUs":         {gmp.AccountingTimeUs, wantTime},
+			"AccountingStartTimeUs":    {gmp.AccountingStartTimeUs, wantStart},
+			"AccountingIsRunning":      {gmp.AccountingIsRunning, wantRunning},
+		} {
+			if got := gatherGaugeValues(t, check.vec); !reflect.DeepEqual(got, check.want) {
+				t.Fatalf("%s (%s) = %v, want %v", name, phase, got, check.want)
+			}
+		}
+	}
+
+	// Failed GetAccountingStats must not emit fake zeros.
+	collect()
+	assertAccounting("GetAccountingStats failure", nil, nil, nil, nil, nil, nil)
+
+	// NVML_VALUE_NOT_AVAILABLE and zero StartTime/Time must not be emitted.
+	statsStatus = nvmlapi.SUCCESS
+	stats = nvmlapi.AccountingStats{
+		GpuUtilization:    math.MaxUint32,
+		MemoryUtilization: math.MaxUint32,
+		MaxMemoryUsage:    math.MaxUint64,
+		Time:              0,
+		StartTime:         0,
+		IsRunning:         1,
+	}
+	collect()
+	assertAccounting("unavailable fields", nil, nil, nil, nil, nil, []float64{1})
+
+	// Genuine zeros on successful query report 0 (except Time == 0 while running).
+	stats = nvmlapi.AccountingStats{
+		GpuUtilization:    0,
+		MemoryUtilization: 0,
+		MaxMemoryUsage:    0,
+		Time:              0,
+		StartTime:         123456,
+		IsRunning:         0,
+	}
+	collect()
+	assertAccounting("genuine zeros", []float64{0}, []float64{0}, []float64{0}, nil, []float64{123456}, []float64{0})
+
+	// Populate all 6 accounting gauges with positive readings.
+	stats = nvmlapi.AccountingStats{
+		GpuUtilization:    25,
+		MemoryUtilization: 35,
+		MaxMemoryUsage:    4096,
+		Time:              500,
+		StartTime:         123456,
+		IsRunning:         1,
+	}
+	collect()
+	assertAccounting(
+		"all positive",
+		[]float64{25},
+		[]float64{35},
+		[]float64{4096},
+		[]float64{500},
+		[]float64{123456},
+		[]float64{1},
+	)
+
+	// Success-to-unavailable transition clears stale individual gauges.
+	stats = nvmlapi.AccountingStats{
+		GpuUtilization:    math.MaxUint32,
+		MemoryUtilization: math.MaxUint32,
+		MaxMemoryUsage:    math.MaxUint64,
+		Time:              0,
+		StartTime:         0,
+		IsRunning:         1,
+	}
+	collect()
+	assertAccounting("success to unavailable", nil, nil, nil, nil, nil, []float64{1})
+
+	// Success-to-failure transition clears all stale accounting gauges.
+	stats = nvmlapi.AccountingStats{
+		GpuUtilization:    25,
+		MemoryUtilization: 35,
+		MaxMemoryUsage:    4096,
+		Time:              500,
+		StartTime:         123456,
+		IsRunning:         1,
+	}
+	collect()
+	statsStatus = nvmlapi.ERROR_NOT_FOUND
+	collect()
+	assertAccounting("success to failure", nil, nil, nil, nil, nil, nil)
 }

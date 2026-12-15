@@ -34,6 +34,7 @@ Helm is the easiest way to use this exporter. [Get the chart here](https://githu
 | `SCRAPE_INTERVAL` | `60s` | no | Exporter's expected matching interval for Prometheus scrapes. It does not configure Prometheus and must be a multiple of `DRIVER_POLL_INTERVAL`. |
 | `EXPORTER_ENDPOINT` | `/metrics` | no | HTTP path for Prometheus metrics. |
 | `EXPORTER_PORT` | `9494` | no | Metrics port. Must be between 1024 and 65535. |
+| `REPORT_ZERO_MEDIA_UTILIZATION` | `false` | no | Report zero utilization counters for media engines (`enc`, `dec`, `ofa`, `jpg`) when NVML utilization queries succeed for an idle process. |
 | `NVML_SEARCH_PATH` | auto-detect | no | Host path containing `libnvidia-ml.so` if auto-detection does not find it. |
 
 ## Metrics

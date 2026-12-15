@@ -188,12 +188,7 @@ func (gmp *GpuMetricsProvider) DeleteValues(containerLabels [][]string, perDevic
 		gmp.OfaUtil.DeleteLabelValues(labels...)
 		gmp.JpgUtil.DeleteLabelValues(labels...)
 		gmp.ProtectedMemoryBytes.DeleteLabelValues(labels...)
-		gmp.AccountingGpuUtil.DeleteLabelValues(labels...)
-		gmp.AccountingMemUtil.DeleteLabelValues(labels...)
-		gmp.AccountingMaxMemoryBytes.DeleteLabelValues(labels...)
-		gmp.AccountingTimeUs.DeleteLabelValues(labels...)
-		gmp.AccountingStartTimeUs.DeleteLabelValues(labels...)
-		gmp.AccountingIsRunning.DeleteLabelValues(labels...)
+		gmp.DeleteAccountingValues(labels)
 		gmp.deleteFingerprints(labelFingerprint.Fingerprint)
 		gmp.deleteZeroedPerDevice(labelFingerprint.Fingerprint)
 	}
@@ -218,7 +213,7 @@ func (gmp *GpuMetricsProvider) SetMemoryValues(
 	perDeviceLabels []string,
 	fingerprint uint64,
 	memoryBytes, protectedMemoryBytes, memoryFootprint float64,
-	memoryKnown bool,
+	memoryKnown, protectedMemoryKnown bool,
 ) {
 	if gmp == nil {
 		return
@@ -234,13 +229,17 @@ func (gmp *GpuMetricsProvider) SetMemoryValues(
 	} else {
 		gmp.deleteMemoryUsage(perDeviceLabels)
 	}
-	gmp.setValueConditionalUnlessFingerprinted(
-		gmp.ProtectedMemoryBytes,
-		perDeviceLabels,
-		fingerprint,
-		protectedMemoryBytes,
-		PositiveValue,
-	)
+	if protectedMemoryKnown {
+		gmp.setValueConditionalUnlessFingerprinted(
+			gmp.ProtectedMemoryBytes,
+			perDeviceLabels,
+			fingerprint,
+			protectedMemoryBytes,
+			PositiveValue,
+		)
+	} else {
+		gmp.deleteProtectedMemoryUsage(perDeviceLabels)
+	}
 }
 
 func (gmp *GpuMetricsProvider) DeleteMemoryUsage(labels []string, fingerprint uint64) {
@@ -251,9 +250,33 @@ func (gmp *GpuMetricsProvider) DeleteMemoryUsage(labels []string, fingerprint ui
 	}
 }
 
+func (gmp *GpuMetricsProvider) DeleteProtectedMemoryUsage(labels []string, fingerprint uint64) {
+	gmp.zeroedMu.Lock()
+	defer gmp.zeroedMu.Unlock()
+	if !gmp.zeroedPerDevice[fingerprint] {
+		gmp.deleteProtectedMemoryUsage(labels)
+	}
+}
+
+func (gmp *GpuMetricsProvider) DeleteAccountingValues(labels []string) {
+	if gmp == nil {
+		return
+	}
+	gmp.AccountingGpuUtil.DeleteLabelValues(labels...)
+	gmp.AccountingMemUtil.DeleteLabelValues(labels...)
+	gmp.AccountingMaxMemoryBytes.DeleteLabelValues(labels...)
+	gmp.AccountingTimeUs.DeleteLabelValues(labels...)
+	gmp.AccountingStartTimeUs.DeleteLabelValues(labels...)
+	gmp.AccountingIsRunning.DeleteLabelValues(labels...)
+}
+
 func (gmp *GpuMetricsProvider) deleteMemoryUsage(labels []string) {
 	gmp.MemoryBytes.DeleteLabelValues(labels...)
 	gmp.MemoryFootprint.DeleteLabelValues(labels...)
+}
+
+func (gmp *GpuMetricsProvider) deleteProtectedMemoryUsage(labels []string) {
+	gmp.ProtectedMemoryBytes.DeleteLabelValues(labels...)
 }
 
 func (gmp *GpuMetricsProvider) deleteZeroedPerDevice(fingerprint uint64) {
