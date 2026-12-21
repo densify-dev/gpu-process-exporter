@@ -39,13 +39,13 @@ jobs:
       - name: Race tests
         run: CGO_CFLAGS=-Wno-deprecated-declarations go test -race ./...
       - name: Install govulncheck
-        run: go install golang.org/x/vuln/cmd/govulncheck@v1.7.0
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
       - name: Vulnerability scan
-        run: $(go env GOPATH)/bin/govulncheck ./...
+        run: '"$(go env GOPATH)/bin/govulncheck" ./...'
       - name: Install Gitleaks
         run: go install github.com/zricethezav/gitleaks/v8@v8.30.1
       - name: Secret scan
-        run: $(go env GOPATH)/bin/gitleaks git --redact --verbose --report-format=json --report-path=gitleaks-report.json .
+        run: '"$(go env GOPATH)/bin/gitleaks" git --redact --verbose --report-format=json --report-path=gitleaks-report.json .'
       - name: Build image without pushing
         run: |
           docker build --build-arg TARGETARCH=amd64 \
@@ -55,7 +55,7 @@ jobs:
       - name: Scan image vulnerabilities
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          version: v0.74.0
+          version: v0.77.0
           image-ref: gpu-process-exporter:ci
           severity: HIGH,CRITICAL
           ignore-unfixed: true

@@ -142,7 +142,7 @@ jobs:
           CGO_CFLAGS=-Wno-deprecated-declarations go test -race ./...
       - name: Install scanners
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@v1.7.0
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
           go install github.com/zricethezav/gitleaks/v8@v8.30.1
       - name: Vulnerability scan
         run: '"$(go env GOPATH)/bin/govulncheck" ./...'
@@ -186,7 +186,7 @@ jobs:
         if: ${{ !cancelled() && steps.build-amd64.outcome == 'success' }}
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          version: v0.74.0
+          version: v0.77.0
           image-ref: gpu-process-exporter:scan-amd64
           severity: HIGH,CRITICAL
           ignore-unfixed: true
@@ -199,7 +199,7 @@ jobs:
         if: ${{ !cancelled() && steps.build-arm64.outcome == 'success' }}
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          version: v0.74.0
+          version: v0.77.0
           image-ref: gpu-process-exporter:scan-arm64
           severity: HIGH,CRITICAL
           ignore-unfixed: true
@@ -216,7 +216,7 @@ jobs:
           format: cyclonedx-json
           output-file: sbom-image-amd64.cyclonedx.json
           artifact-name: sbom-image-amd64.cyclonedx.json
-          syft-version: v1.51.0
+          syft-version: v1.58.0
           upload-artifact: true
           upload-release-assets: false
       - name: Generate arm64 SBOM
@@ -227,7 +227,7 @@ jobs:
           format: cyclonedx-json
           output-file: sbom-image-arm64.cyclonedx.json
           artifact-name: sbom-image-arm64.cyclonedx.json
-          syft-version: v1.51.0
+          syft-version: v1.58.0
           upload-artifact: true
           upload-release-assets: false
       - name: Log in to Docker Hub
@@ -294,7 +294,7 @@ jobs:
           !cancelled() &&
           steps.version.outputs.stable == 'true' &&
           steps.build.outcome == 'success'
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           app-id: ${{ secrets.KUBEXAUTOMATION_APP_ID }}
           private-key: ${{ secrets.KUBEXAUTOMATION_APP_PRIVATE_KEY }}
