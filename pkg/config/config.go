@@ -5,6 +5,7 @@ package config
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -25,6 +26,12 @@ const (
 	DefaultExporterPort               = uint64(9494)
 	ReportZeroMediaUtilizationEnvVar  = "REPORT_ZERO_MEDIA_UTILIZATION"
 	DefaultReportZeroMediaUtilization = false
+	CollectDeviceMetricsEnvVar        = "COLLECT_DEVICE_METRICS"
+	DefaultCollectDeviceMetrics       = true
+	CollectGpmMetricsEnvVar           = "COLLECT_GPM_METRICS"
+	DefaultCollectGpmMetrics          = true
+	DeviceMetricsPollIntervalEnvVar   = "DEVICE_METRICS_POLL_INTERVAL"
+	DefaultDeviceMetricsPollInterval  = 5 * time.Second
 	minAllowedPort                    = uint64(1024)
 	maxAllowedPort                    = uint64(65535)
 )
@@ -37,6 +44,9 @@ type Config struct {
 	ExporterEndpoint           string
 	ExporterPort               uint64
 	ReportZeroMediaUtilization bool
+	CollectDeviceMetrics       bool
+	CollectGpmMetrics          bool
+	DeviceMetricsPollInterval  time.Duration
 }
 
 var config *Config
@@ -74,7 +84,25 @@ func loadConfig(provider value.Provider) (*Config, error) {
 		ReportZeroMediaUtilizationEnvVar,
 		DefaultReportZeroMediaUtilization,
 	)
+	collectDeviceMetrics := value.ParseValueOrDefault[bool](
+		provider,
+		CollectDeviceMetricsEnvVar,
+		DefaultCollectDeviceMetrics,
+	)
+	collectGpmMetrics := value.ParseValueOrDefault[bool](
+		provider,
+		CollectGpmMetricsEnvVar,
+		DefaultCollectGpmMetrics,
+	)
 	if err := validateIntervals(driverPollInterval, scrapeInterval); err != nil {
+		return nil, fmt.Errorf("invalid config: %w", err)
+	}
+	deviceMetricsPollInterval, err := parseDeviceMetricsPollInterval(
+		provider,
+		driverPollInterval,
+		collectDeviceMetrics,
+	)
+	if err != nil {
 		return nil, fmt.Errorf("invalid config: %w", err)
 	}
 	if err := validateExporterPort(exporterPort); err != nil {
@@ -88,7 +116,47 @@ func loadConfig(provider value.Provider) (*Config, error) {
 		ExporterEndpoint:           exporterEndpoint,
 		ExporterPort:               exporterPort,
 		ReportZeroMediaUtilization: reportZeroMediaUtilization,
+		CollectDeviceMetrics:       collectDeviceMetrics,
+		CollectGpmMetrics:          collectGpmMetrics,
+		DeviceMetricsPollInterval:  deviceMetricsPollInterval,
 	}, nil
+}
+
+func parseDeviceMetricsPollInterval(
+	provider value.Provider,
+	driverPollInterval time.Duration,
+	collectDeviceMetrics bool,
+) (time.Duration, error) {
+	raw := strings.TrimSpace(provider.GetValue(DeviceMetricsPollIntervalEnvVar))
+	if raw == value.Empty {
+		return max(DefaultDeviceMetricsPollInterval, driverPollInterval), nil
+	}
+	interval, err := value.Parse[time.Duration](raw)
+	if err != nil {
+		return 0, fmt.Errorf("parse %s: %w", DeviceMetricsPollIntervalEnvVar, err)
+	}
+	if collectDeviceMetrics {
+		if err := validateDeviceMetricsPollInterval(driverPollInterval, interval); err != nil {
+			return 0, err
+		}
+	}
+	return interval, nil
+}
+
+func validateDeviceMetricsPollInterval(driverPollInterval, deviceMetricsPollInterval time.Duration) error {
+	if deviceMetricsPollInterval <= 0 {
+		return fmt.Errorf("%s must be > 0, got %v", DeviceMetricsPollIntervalEnvVar, deviceMetricsPollInterval)
+	}
+	if deviceMetricsPollInterval < driverPollInterval {
+		return fmt.Errorf(
+			"%s (%v) must be >= %s (%v)",
+			DeviceMetricsPollIntervalEnvVar,
+			deviceMetricsPollInterval,
+			DriverPollIntervalEnvVar,
+			driverPollInterval,
+		)
+	}
+	return nil
 }
 
 func validateIntervals(driverPollInterval, scrapeInterval time.Duration) error {

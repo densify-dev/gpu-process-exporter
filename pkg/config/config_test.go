@@ -136,7 +136,9 @@ func TestValidateExporterPort(t *testing.T) {
 }
 
 const (
-	nodeA = "node-a"
+	nodeA        = "node-a"
+	tenSeconds   = "10s"
+	sixtySeconds = "60s"
 )
 
 func TestLoadConfigReturnsErrors(t *testing.T) {
@@ -157,7 +159,7 @@ func TestLoadConfigReturnsErrors(t *testing.T) {
 			values: map[string]string{
 				NodeNameEnvVar:           nodeA,
 				DriverPollIntervalEnvVar: "4s",
-				ScrapeIntervalEnvVar:     "10s",
+				ScrapeIntervalEnvVar:     tenSeconds,
 			},
 			wantErrContains: "exact multiple",
 		},
@@ -168,6 +170,32 @@ func TestLoadConfigReturnsErrors(t *testing.T) {
 				ExporterPortEnvVar: "65536",
 			},
 			wantErrContains: portRange,
+		},
+		{
+			name: "device metrics poll interval below driver poll interval",
+			values: map[string]string{
+				NodeNameEnvVar:                  nodeA,
+				DriverPollIntervalEnvVar:        "5s",
+				ScrapeIntervalEnvVar:            sixtySeconds,
+				DeviceMetricsPollIntervalEnvVar: "2s",
+			},
+			wantErrContains: DeviceMetricsPollIntervalEnvVar,
+		},
+		{
+			name: "zero device metrics poll interval",
+			values: map[string]string{
+				NodeNameEnvVar:                  nodeA,
+				DeviceMetricsPollIntervalEnvVar: "0s",
+			},
+			wantErrContains: DeviceMetricsPollIntervalEnvVar,
+		},
+		{
+			name: "unparseable device metrics poll interval",
+			values: map[string]string{
+				NodeNameEnvVar:                  nodeA,
+				DeviceMetricsPollIntervalEnvVar: "not-a-duration",
+			},
+			wantErrContains: DeviceMetricsPollIntervalEnvVar,
 		},
 	}
 
@@ -198,15 +226,57 @@ func TestLoadConfigSuccess(t *testing.T) {
 	if defaultCfg.ReportZeroMediaUtilization {
 		t.Fatalf("default ReportZeroMediaUtilization = true, want false")
 	}
+	if !defaultCfg.CollectDeviceMetrics {
+		t.Fatalf("default CollectDeviceMetrics = false, want true")
+	}
+	if !defaultCfg.CollectGpmMetrics {
+		t.Fatalf("default CollectGpmMetrics = false, want true")
+	}
+	if defaultCfg.DeviceMetricsPollInterval != DefaultDeviceMetricsPollInterval {
+		t.Fatalf(
+			"default DeviceMetricsPollInterval = %v, want %v",
+			defaultCfg.DeviceMetricsPollInterval,
+			DefaultDeviceMetricsPollInterval,
+		)
+	}
+
+	slowDriverCfg, err := loadConfig(value.MapProvider(map[string]string{
+		NodeNameEnvVar:           nodeA,
+		DriverPollIntervalEnvVar: tenSeconds,
+		ScrapeIntervalEnvVar:     sixtySeconds,
+	}))
+	if err != nil {
+		t.Fatalf("loadConfig() with 10s driver poll error = %v, want nil", err)
+	}
+	if slowDriverCfg.DeviceMetricsPollInterval != 10*time.Second {
+		t.Fatalf("DeviceMetricsPollInterval = %v, want 10s", slowDriverCfg.DeviceMetricsPollInterval)
+	}
+
+	disabledDeviceCfg, err := loadConfig(value.MapProvider(map[string]string{
+		NodeNameEnvVar:                  nodeA,
+		DriverPollIntervalEnvVar:        "5s",
+		ScrapeIntervalEnvVar:            sixtySeconds,
+		CollectDeviceMetricsEnvVar:      "false",
+		DeviceMetricsPollIntervalEnvVar: "2s",
+	}))
+	if err != nil {
+		t.Fatalf("loadConfig() with device metrics disabled error = %v, want nil", err)
+	}
+	if disabledDeviceCfg.CollectDeviceMetrics {
+		t.Fatalf("CollectDeviceMetrics = true, want false")
+	}
 
 	cfg, err := loadConfig(value.MapProvider(map[string]string{
 		NodeNameEnvVar:                   nodeA,
 		HostProcMountPointEnvVar:         "/proc",
 		DriverPollIntervalEnvVar:         "2s",
-		ScrapeIntervalEnvVar:             "10s",
+		ScrapeIntervalEnvVar:             tenSeconds,
 		ExporterEndpointEnvVar:           "/custom-metrics",
 		ExporterPortEnvVar:               "9443",
 		ReportZeroMediaUtilizationEnvVar: "TRUE",
+		CollectDeviceMetricsEnvVar:       "true",
+		CollectGpmMetricsEnvVar:          "false",
+		DeviceMetricsPollIntervalEnvVar:  "7s",
 	}))
 	if err != nil {
 		t.Fatalf("loadConfig() error = %v, want nil", err)
@@ -217,7 +287,10 @@ func TestLoadConfigSuccess(t *testing.T) {
 		cfg.ScrapeInterval != 10*time.Second ||
 		cfg.ExporterEndpoint != "/custom-metrics" ||
 		cfg.ExporterPort != 9443 ||
-		!cfg.ReportZeroMediaUtilization {
+		!cfg.ReportZeroMediaUtilization ||
+		!cfg.CollectDeviceMetrics ||
+		cfg.CollectGpmMetrics ||
+		cfg.DeviceMetricsPollInterval != 7*time.Second {
 		t.Fatalf("loadConfig() = %+v, want configured values", cfg)
 	}
 }

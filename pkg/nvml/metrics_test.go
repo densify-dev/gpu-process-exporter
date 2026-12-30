@@ -35,46 +35,51 @@ const (
 	testHelpNVML          = "test metric"
 )
 
-func TestGroupProcessUtilizationInfo(t *testing.T) {
+func TestDeduplicateProcessUtilizationInfo(t *testing.T) {
 	samples := []nvmlapi.ProcessUtilizationInfo_v1{
+		{Pid: 0, TimeStamp: 250, SmUtil: 99},
 		{Pid: 20, TimeStamp: 200, SmUtil: 1},
 		{Pid: 20, TimeStamp: 240, SmUtil: 2},
 		{Pid: 21, TimeStamp: 230, SmUtil: 3},
 		{Pid: 22, TimeStamp: 180, SmUtil: 4},
 		{Pid: 20, TimeStamp: 240, SmUtil: 5},
 	}
-	testGroupProcessUtilization(t, samples)
+	testDeduplicateProcessUtilization(t, samples)
 }
 
-func TestGroupProcessUtilizationSamples(t *testing.T) {
+func TestDeduplicateProcessUtilizationSamples(t *testing.T) {
 	samples := []nvmlapi.ProcessUtilizationSample{
+		{Pid: 0, TimeStamp: 250, SmUtil: 99},
 		{Pid: 20, TimeStamp: 200, SmUtil: 1},
 		{Pid: 20, TimeStamp: 240, SmUtil: 2},
 		{Pid: 21, TimeStamp: 230, SmUtil: 3},
 		{Pid: 22, TimeStamp: 180, SmUtil: 4},
 		{Pid: 20, TimeStamp: 240, SmUtil: 5},
 	}
-	testGroupProcessUtilization(t, samples)
+	testDeduplicateProcessUtilization(t, samples)
 }
 
-func testGroupProcessUtilization[U Utilization](t *testing.T, us []U) {
-	groups, maxSeenTs := groupUtilizations(us, 200)
+func testDeduplicateProcessUtilization[U Utilization](t *testing.T, us []U) {
+	byPid, maxSeenTs, regressed := deduplicateProcessUtilizations(us, 200)
+	if regressed {
+		t.Fatalf("unexpected timestamp regression")
+	}
 	if maxSeenTs != 240 {
 		t.Fatalf("maxSeenTs = %d, want 240", maxSeenTs)
 	}
-	if len(groups) != 2 {
-		t.Fatalf("len(groups) = %d, want 2", len(groups))
+	if len(byPid) != 2 {
+		t.Fatalf("len(byPid) = %d, want 2", len(byPid))
 	}
-	if groups[0].timestamp != 230 || groups[1].timestamp != 240 {
-		t.Fatalf("timestamps = %d, %d; want 230, 240", groups[0].timestamp, groups[1].timestamp)
+	if _, ok := byPid[0]; ok {
+		t.Fatalf("pid 0 should have been filtered")
 	}
-	if got := getSmUtil(groups[0].utilizations[21]); got != 3 {
+	if got := getSmUtil(byPid[21]); got != 3 {
 		t.Fatalf("pid 21 SmUtil = %d, want 3", got)
 	}
-	if got := getSmUtil(groups[1].utilizations[20]); got != 5 {
+	if got := getSmUtil(byPid[20]); got != 5 {
 		t.Fatalf("pid 20 duplicate timestamp SmUtil = %d, want 5", got)
 	}
-	if _, ok := groups[0].utilizations[22]; ok {
+	if _, ok := byPid[22]; ok {
 		t.Fatalf("pid 22 should have been filtered as stale")
 	}
 }
@@ -89,14 +94,20 @@ func getSmUtil[U Utilization](u U) (smUtil uint32) {
 	return
 }
 
-func TestSampleWeightSecondsUsesDefaultForFirstSample(t *testing.T) {
+func TestBoundedFallbackWindowSeconds(t *testing.T) {
 	mc := &MetricsCollector{defaultUtilSampleInterval: 2.5}
 
-	if got := mc.sampleWeightSeconds(0, 40); got != 2.5 {
-		t.Fatalf("sampleWeightSeconds first sample = %v, want 2.5", got)
+	if got := mc.boundedFallbackWindowSeconds(0, 40, false); got != 2.5 {
+		t.Fatalf("first sample window = %v, want 2.5", got)
 	}
-	if got := mc.sampleWeightSeconds(1_000_000, 3_500_000); got != 2.5 {
-		t.Fatalf("sampleWeightSeconds delta = %v, want 2.5", got)
+	if got := mc.boundedFallbackWindowSeconds(1_000_000, 3_500_000, false); got != 2.5 {
+		t.Fatalf("delta window = %v, want 2.5", got)
+	}
+	if got := mc.boundedFallbackWindowSeconds(1_000_000, 121_000_000, true); got != 2.5 {
+		t.Fatalf("post-idle fallback window = %v, want 2.5", got)
+	}
+	if got := mc.boundedFallbackWindowSeconds(1_000_000, 121_000_000, false); got != defaultDriverBufferHorizonSec {
+		t.Fatalf("long gap capped window = %v, want %v", got, defaultDriverBufferHorizonSec)
 	}
 }
 
@@ -170,7 +181,7 @@ func TestEnrichGpuMetricsCachesAccountingStats(t *testing.T) {
 	}
 }
 
-func TestGetProcessDetailMap(t *testing.T) {
+func TestGetProcessDetailScanFallback(t *testing.T) {
 	details := []nvmlapi.ProcessDetail_v1{
 		{Pid: 21, UsedGpuCcProtectedMemory: 128},
 		{Pid: 22, UsedGpuCcProtectedMemory: 256},
@@ -184,13 +195,13 @@ func TestGetProcessDetailMap(t *testing.T) {
 		},
 	}
 
-	got := (&MetricsCollector{}).getProcessDetailMap(device)
+	got := (&MetricsCollector{}).scanProtectedProcessMemory("gpu-a", device)
 
-	if len(got) != 2 {
-		t.Fatalf("len(got) = %d, want 2", len(got))
+	if !got.complete || len(got.nonMpsByPid) != 2 {
+		t.Fatalf("unexpected process detail scan: %+v", got)
 	}
-	if got[21].UsedGpuCcProtectedMemory != 128 || got[22].UsedGpuCcProtectedMemory != 256 {
-		t.Fatalf("unexpected process detail map: %+v", got)
+	if got.nonMpsByPid[21] != 128 || got.nonMpsByPid[22] != 256 {
+		t.Fatalf("unexpected process detail map: %+v", got.nonMpsByPid)
 	}
 }
 
@@ -206,21 +217,24 @@ func TestGetRunningProcessMemoryIncludesGraphicsOnlyProcesses(t *testing.T) {
 				{Pid: 32, UsedGpuMemory: 256},
 			}, nvmlapi.SUCCESS
 		},
+		GetMPSComputeRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			return nil, nvmlapi.ERROR_NOT_SUPPORTED
+		},
 	}
 
-	got, complete := getRunningProcessMemory(device)
-	if !complete {
+	scan := scanRunningProcessMemory(device)
+	if !scan.complete {
 		t.Fatal("successful process lists should be complete")
 	}
 
-	if len(got) != 2 {
-		t.Fatalf("len(got) = %d, want 2: %+v", len(got), got)
+	if len(scan.nonMpsByPid) != 2 {
+		t.Fatalf("len(nonMpsByPid) = %d, want 2: %+v", len(scan.nonMpsByPid), scan.nonMpsByPid)
 	}
-	if got[31] != 128 {
-		t.Fatalf("compute process memory = %d, want 128", got[31])
+	if scan.nonMpsByPid[31] != 128 {
+		t.Fatalf("compute process memory = %d, want 128", scan.nonMpsByPid[31])
 	}
-	if got[32] != 256 {
-		t.Fatalf("graphics process memory = %d, want 256", got[32])
+	if scan.nonMpsByPid[32] != 256 {
+		t.Fatalf("graphics process memory = %d, want 256", scan.nonMpsByPid[32])
 	}
 }
 
@@ -241,13 +255,16 @@ func TestGetRunningProcessMemoryDeduplicatesComputeAndGraphicsProcesses(t *testi
 				{Pid: 44, UsedGpuMemory: math.MaxUint64},
 			}, nvmlapi.SUCCESS
 		},
+		GetMPSComputeRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			return nil, nvmlapi.ERROR_NOT_SUPPORTED
+		},
 	}
 
-	got, _ := getRunningProcessMemory(device)
+	scan := scanRunningProcessMemory(device)
 
 	want := map[uint32]uint64{41: 256, 42: math.MaxUint64, 43: 0, 44: 0}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("deduplicated process memory = %v, want %v", got, want)
+	if !reflect.DeepEqual(scan.nonMpsByPid, want) {
+		t.Fatalf("deduplicated process memory = %v, want %v", scan.nonMpsByPid, want)
 	}
 }
 
@@ -289,6 +306,9 @@ func TestCollectReportsCapacityAndCompleteContainerMemory(t *testing.T) {
 		GetGraphicsRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
 			return nil, graphicsStatus
 		},
+		GetMPSComputeRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			return nil, nvmlapi.ERROR_NOT_SUPPORTED
+		},
 		GetRunningProcessDetailListFunc: func() (nvmlapi.ProcessDetailList, nvmlapi.Return) {
 			return nvmlapi.ProcessDetailList{}, nvmlapi.ERROR_NOT_SUPPORTED
 		},
@@ -300,6 +320,9 @@ func TestCollectReportsCapacityAndCompleteContainerMemory(t *testing.T) {
 		},
 		GetProcessesUtilizationInfoFunc: func() (nvmlapi.ProcessesUtilizationInfo, nvmlapi.Return) {
 			return nvmlapi.ProcessesUtilizationInfo{}, nvmlapi.ERROR_NOT_SUPPORTED
+		},
+		GetSamplesFunc: func(nvmlapi.SamplingType, uint64) (nvmlapi.ValueType, []nvmlapi.Sample, nvmlapi.Return) {
+			return nvmlapi.VALUE_TYPE_UNSIGNED_INT, nil, nvmlapi.ERROR_NOT_SUPPORTED
 		},
 	}
 
@@ -342,8 +365,30 @@ func TestCollectReportsCapacityAndCompleteContainerMemory(t *testing.T) {
 		}
 	}
 
+	assertDeviceMemoryTotal := func(want ...float64) {
+		t.Helper()
+		registry := clientprom.NewRegistry()
+		registry.MustRegister(gmp.DeviceCollector)
+		families, err := registry.Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var values []float64
+		for _, family := range families {
+			if family.GetName() != gpuprom.MetricDeviceMemoryTotalBytesName {
+				continue
+			}
+			for _, metric := range family.GetMetric() {
+				values = append(values, metric.GetGauge().GetValue())
+			}
+		}
+		if !reflect.DeepEqual(values, want) {
+			t.Fatalf("%s: gauge values = %v, want %v", gpuprom.MetricDeviceMemoryTotalBytesName, values, want)
+		}
+	}
+
 	collect(1, nvmlapi.SUCCESS, nvmlapi.SUCCESS)
-	assertGauges(gmp.DeviceMemoryTotalBytes, float64(info.TotalMemory))
+	assertDeviceMemoryTotal(float64(info.TotalMemory))
 	assertGauges(gmp.MemoryBytes)
 
 	processes = []nvmlapi.ProcessInfo{{Pid: 31, UsedGpuMemory: 128}, {Pid: 32, UsedGpuMemory: 256}}
@@ -370,7 +415,7 @@ func TestCollectReportsCapacityAndCompleteContainerMemory(t *testing.T) {
 	collect(1, nvmlapi.SUCCESS, nvmlapi.SUCCESS)
 	assertGauges(gmp.MemoryBytes)
 	assertGauges(gmp.MemoryFootprint)
-	assertGauges(gmp.DeviceMemoryTotalBytes, float64(info.TotalMemory))
+	assertDeviceMemoryTotal(float64(info.TotalMemory))
 
 	processes = runningProcesses
 	collect(1, nvmlapi.SUCCESS, nvmlapi.SUCCESS)
@@ -401,10 +446,12 @@ func TestCollectReportsCapacityAndCompleteContainerMemory(t *testing.T) {
 	assertGauges(gmp.MemoryBytes, 0)
 	assertGauges(gmp.MemoryFootprint, 0)
 	collect(0, nvmlapi.ERROR_UNKNOWN, nvmlapi.SUCCESS)
+	collect(1, nvmlapi.SUCCESS, nvmlapi.ERROR_UNKNOWN)
+	assertDeviceMemoryTotal(float64(info.TotalMemory))
 	collect(1, nvmlapi.SUCCESS, nvmlapi.ERROR_GPU_IS_LOST)
-	assertGauges(gmp.DeviceMemoryTotalBytes, float64(info.TotalMemory))
+	assertDeviceMemoryTotal()
 	collect(0, nvmlapi.SUCCESS, nvmlapi.SUCCESS)
-	assertGauges(gmp.DeviceMemoryTotalBytes)
+	assertDeviceMemoryTotal()
 }
 
 func TestReportMetricsSetsGaugesAndCounters(t *testing.T) {
@@ -568,14 +615,11 @@ func newTestGpuMetricsProvider() *gpuprom.GpuMetricsProvider {
 	)
 
 	gmp := &gpuprom.GpuMetricsProvider{
-		Requests:         newTestGaugeVec("test_nvml_requests", containerLabels),
-		Limits:           newTestGaugeVec("test_nvml_limits", containerLabels),
-		MemoryBytes:      newTestGaugeVec("test_nvml_memory_bytes", perDeviceLabels),
-		MemoryTotalBytes: newTestGaugeVec("test_nvml_memory_total_bytes", perDeviceLabels),
-		DeviceMemoryTotalBytes: newTestGaugeVec(
-			gpuprom.MetricDeviceMemoryTotalBytesName,
-			[]string{gpuprom.LabelNode, gpuprom.LabelGpuUuid, gpuprom.LabelGpuModel},
-		),
+		Requests:                 newTestGaugeVec("test_nvml_requests", containerLabels),
+		Limits:                   newTestGaugeVec("test_nvml_limits", containerLabels),
+		MemoryBytes:              newTestGaugeVec("test_nvml_memory_bytes", perDeviceLabels),
+		MemoryTotalBytes:         newTestGaugeVec("test_nvml_memory_total_bytes", perDeviceLabels),
+		DeviceCollector:          gpuprom.NewDeviceCollector(),
 		MemoryFootprint:          newTestGaugeVec("test_nvml_memory_footprint", perDeviceLabels),
 		SmUtil:                   newTestCounterVec("test_nvml_sm_util", perDeviceLabels),
 		MemoryUtil:               newTestCounterVec("test_nvml_memory_util", perDeviceLabels),
@@ -706,6 +750,16 @@ func newTestProcCollector(
 	}
 	device.GetUUIDFunc = func() (string, nvmlapi.Return) {
 		return uuid, nvmlapi.SUCCESS
+	}
+	if device.GetSamplesFunc == nil {
+		device.GetSamplesFunc = func(nvmlapi.SamplingType, uint64) (nvmlapi.ValueType, []nvmlapi.Sample, nvmlapi.Return) {
+			return nvmlapi.VALUE_TYPE_UNSIGNED_INT, nil, nvmlapi.ERROR_NOT_SUPPORTED
+		}
+	}
+	if device.GetMPSComputeRunningProcessesFunc == nil {
+		device.GetMPSComputeRunningProcessesFunc = func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			return nil, nvmlapi.ERROR_NOT_SUPPORTED
+		}
 	}
 	store := &kube.Store{}
 	setUnexportedField(store, "mapper", process.NewMapper(cfg))

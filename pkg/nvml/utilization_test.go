@@ -1,0 +1,566 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package nvml
+
+import (
+	"math"
+	"os"
+	"path/filepath"
+	"strconv"
+	"testing"
+	"time"
+
+	nvmlapi "github.com/NVIDIA/go-nvml/pkg/nvml"
+	nvmlmock "github.com/NVIDIA/go-nvml/pkg/nvml/mock"
+	"github.com/densify-dev/gpu-process-exporter/pkg/config"
+	"github.com/densify-dev/gpu-process-exporter/pkg/kube"
+	"github.com/densify-dev/gpu-process-exporter/pkg/model"
+	"github.com/densify-dev/gpu-process-exporter/pkg/process"
+	gpuprom "github.com/densify-dev/gpu-process-exporter/pkg/prometheus"
+	"k8s.io/apimachinery/pkg/types"
+)
+
+type fakeNvmlBridge struct {
+	getProcUtilFn func(uuid string, lastSeenTs uint64) ([]nvmlapi.ProcessUtilizationSample, nvmlapi.Return)
+	getExtUtilFn  func(uuid string, lastSeenTs uint64) ([]nvmlapi.ProcessUtilizationInfo_v1, nvmlapi.Return)
+	getDetailFn   func(uuid string, mode uint32) ([]nvmlapi.ProcessDetail_v1, nvmlapi.Return)
+}
+
+func (f *fakeNvmlBridge) GetProcessUtilization(
+	uuid string,
+	lastSeenTs uint64,
+) ([]nvmlapi.ProcessUtilizationSample, nvmlapi.Return) {
+	if f.getProcUtilFn == nil {
+		return nil, nvmlapi.ERROR_FUNCTION_NOT_FOUND
+	}
+	return f.getProcUtilFn(uuid, lastSeenTs)
+}
+
+func (f *fakeNvmlBridge) GetProcessesUtilizationInfo(
+	uuid string,
+	lastSeenTs uint64,
+) ([]nvmlapi.ProcessUtilizationInfo_v1, nvmlapi.Return) {
+	if f.getExtUtilFn == nil {
+		return nil, nvmlapi.ERROR_FUNCTION_NOT_FOUND
+	}
+	return f.getExtUtilFn(uuid, lastSeenTs)
+}
+
+func (f *fakeNvmlBridge) GetRunningProcessDetailList(
+	uuid string,
+	mode uint32,
+) ([]nvmlapi.ProcessDetail_v1, nvmlapi.Return) {
+	if f.getDetailFn == nil {
+		return nil, nvmlapi.ERROR_FUNCTION_NOT_FOUND
+	}
+	return f.getDetailFn(uuid, mode)
+}
+
+func (f *fakeNvmlBridge) InvalidateHandle(string) {}
+
+func newMultiContainerUtilTest(
+	t *testing.T,
+	pidToContainer map[int]string,
+	device *nvmlmock.Device,
+) (*MetricsCollector, *gpuprom.GpuMetricsProvider, map[string][]string) {
+	t.Helper()
+	const (
+		podUID = "abcdef01-2345-6789-abcd-ef0123456789"
+		uuid   = "GPU-UTIL-1"
+	)
+	cfg := &config.Config{
+		NodeName:                   testNodeNameNVML,
+		HostProcMountPoint:         t.TempDir(),
+		DriverPollInterval:         time.Second,
+		DeviceMetricsPollInterval:  5 * time.Second,
+		CollectDeviceMetrics:       false,
+		ReportZeroMediaUtilization: true,
+	}
+	req := int64(1)
+	lim := int64(1)
+	containers := make(map[string]*model.GpuContainer)
+	for pid, cid := range pidToContainer {
+		procDir := filepath.Join(cfg.HostProcMountPoint, strconv.Itoa(pid))
+		if err := os.Mkdir(procDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cgroup := "0::/kubepods.slice/pod" + podUID + ".slice/cri-containerd-" + cid + ".scope\n"
+		if err := os.WriteFile(filepath.Join(procDir, "cgroup"), []byte(cgroup), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, exists := containers[cid]; !exists {
+			containers[cid] = &model.GpuContainer{
+				GpuContainerKey: &model.GpuContainerKey{PodUid: podUID, ContainerId: cid},
+				NodeName:        cfg.NodeName,
+				Namespace:       testNamespaceNVML,
+				PodName:         testPodNameNVML,
+				ContainerName:   cid[:8],
+				GpuRequest:      &req,
+				GpuLimit:        &lim,
+				DeviceLabels:    make(map[string]*model.DeviceModelFingerprint),
+			}
+		}
+	}
+
+	info := &model.DeviceInfo{
+		Uuid:        uuid,
+		ModelName:   testModelNameNVML,
+		TotalMemory: 80 * 1024 * model.MiB,
+	}
+	device.GetUUIDFunc = func() (string, nvmlapi.Return) { return uuid, nvmlapi.SUCCESS }
+	if device.GetComputeRunningProcessesFunc == nil {
+		device.GetComputeRunningProcessesFunc = func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			return nil, nvmlapi.SUCCESS
+		}
+	}
+	if device.GetGraphicsRunningProcessesFunc == nil {
+		device.GetGraphicsRunningProcessesFunc = func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			return nil, nvmlapi.SUCCESS
+		}
+	}
+	if device.GetMPSComputeRunningProcessesFunc == nil {
+		device.GetMPSComputeRunningProcessesFunc = func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			return nil, nvmlapi.ERROR_NOT_SUPPORTED
+		}
+	}
+	if device.GetRunningProcessDetailListFunc == nil {
+		device.GetRunningProcessDetailListFunc = func() (nvmlapi.ProcessDetailList, nvmlapi.Return) {
+			return nvmlapi.ProcessDetailList{}, nvmlapi.ERROR_NOT_SUPPORTED
+		}
+	}
+	if device.GetProcessesUtilizationInfoFunc == nil {
+		device.GetProcessesUtilizationInfoFunc = func() (nvmlapi.ProcessesUtilizationInfo, nvmlapi.Return) {
+			return nvmlapi.ProcessesUtilizationInfo{}, nvmlapi.ERROR_NOT_SUPPORTED
+		}
+	}
+
+	store := &kube.Store{}
+	setUnexportedField(store, "mapper", process.NewMapper(cfg))
+	setUnexportedField(store, "gpuContainers", map[types.UID]map[string]*model.GpuContainer{
+		podUID: containers,
+	})
+	gmp := newTestGpuMetricsProvider()
+	mc := NewMetricsCollector(store, cfg, gmp)
+	mc.devices[uuid] = info
+
+	labelsByContainer := make(map[string][]string, len(containers))
+	for cid := range containers {
+		_, perDev, _, _, _ := store.GetMetricLabelsAndValues(
+			&model.GpuContainerKey{PodUid: podUID, ContainerId: cid},
+			info,
+		)
+		labelsByContainer[cid] = perDev
+	}
+	return mc, gmp, labelsByContainer
+}
+
+func TestPostIdleInflationPreventedByGetSamplesBracketEvenWithDeviceMetricsOff(t *testing.T) {
+	const cidA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	var currentGpuSamples []nvmlapi.Sample
+	var currentProcSamples []nvmlapi.ProcessUtilizationSample
+	procRet := nvmlapi.ERROR_NOT_FOUND
+	var seenSince []uint64
+
+	device := &nvmlmock.Device{
+		GetSamplesFunc: func(st nvmlapi.SamplingType, since uint64) (nvmlapi.ValueType, []nvmlapi.Sample, nvmlapi.Return) {
+			if st != nvmlapi.GPU_UTILIZATION_SAMPLES {
+				return nvmlapi.VALUE_TYPE_UNSIGNED_INT, nil, nvmlapi.ERROR_NOT_SUPPORTED
+			}
+			var out []nvmlapi.Sample
+			for _, s := range currentGpuSamples {
+				if s.TimeStamp > since {
+					out = append(out, s)
+				}
+			}
+			return nvmlapi.VALUE_TYPE_UNSIGNED_INT, out, nvmlapi.SUCCESS
+		},
+		GetProcessUtilizationFunc: func(since uint64) ([]nvmlapi.ProcessUtilizationSample, nvmlapi.Return) {
+			seenSince = append(seenSince, since)
+			return currentProcSamples, procRet
+		},
+	}
+
+	// COLLECT_DEVICE_METRICS=false MUST NOT disable GetSamples(GPU_UTILIZATION_SAMPLES) for container utilization.
+	mc, gmp, labels := newMultiContainerUtilTest(t, map[int]string{101: cidA}, device)
+	run := func() {
+		mc.collect(
+			func() (int, nvmlapi.Return) { return 1, nvmlapi.SUCCESS },
+			func(int) (nvmlapi.Device, nvmlapi.Return) { return device, nvmlapi.SUCCESS },
+		)
+	}
+
+	// Tick 0: prime cursor at t=1.0s without injecting pre-startup ring-buffer history.
+	currentGpuSamples = []nvmlapi.Sample{
+		{TimeStamp: 800_000, SampleValue: encodeUint32(50)},
+		{TimeStamp: 1_000_000, SampleValue: encodeUint32(50)},
+	}
+	currentProcSamples = []nvmlapi.ProcessUtilizationSample{
+		{Pid: 101, TimeStamp: 1_000_000, SmUtil: 50},
+	}
+	procRet = nvmlapi.SUCCESS
+	run()
+	if got := mc.utilizationLastSeenByGpu["GPU-UTIL-1"]; got != 1_000_000 {
+		t.Fatalf("cursor after startup prime = %d, want 1000000", got)
+	}
+	initialVal := counterValue(t, gmp.SmUtil.WithLabelValues(labels[cidA]...))
+	if initialVal != 0 {
+		t.Fatalf("initial primed SmUtil = %v, want 0", initialVal)
+	}
+
+	// Simulate 120s idle period where GetProcessUtilization returns NOT_FOUND,
+	// while GetSamples advances the cursor at t=120.0s.
+	procRet = nvmlapi.ERROR_NOT_FOUND
+	currentProcSamples = nil
+	currentGpuSamples = []nvmlapi.Sample{
+		{TimeStamp: 119_800_000, SampleValue: encodeUint32(0)},
+		{TimeStamp: 120_000_000, SampleValue: encodeUint32(0)},
+	}
+	run()
+	if got := mc.utilizationLastSeenByGpu["GPU-UTIL-1"]; got != 120_000_000 {
+		t.Fatalf("cursor after idle NOT_FOUND = %d, want 120000000", got)
+	}
+
+	// Tick 2: 1s burst from 120.0s to 121.0s (50% SM).
+	// Without GetSamples advancement, weight would have been 120s (inflated to +6000);
+	// with GetSamples bracket, weight is exactly 1.0s (+50).
+	procRet = nvmlapi.SUCCESS
+	currentGpuSamples = []nvmlapi.Sample{
+		{TimeStamp: 120_200_000, SampleValue: encodeUint32(50)},
+		{TimeStamp: 120_400_000, SampleValue: encodeUint32(50)},
+		{TimeStamp: 120_600_000, SampleValue: encodeUint32(50)},
+		{TimeStamp: 120_800_000, SampleValue: encodeUint32(50)},
+		{TimeStamp: 121_000_000, SampleValue: encodeUint32(50)},
+	}
+	currentProcSamples = []nvmlapi.ProcessUtilizationSample{
+		{Pid: 101, TimeStamp: 121_000_000, SmUtil: 50},
+	}
+	run()
+	delta := counterValue(t, gmp.SmUtil.WithLabelValues(labels[cidA]...)) - initialVal
+	if math.Abs(delta-50.0) > 1e-6 {
+		t.Fatalf("post-idle burst SmUtil delta = %v, want 50.0 (not inflated by 120s idle)", delta)
+	}
+	if len(seenSince) < 3 || seenSince[2] != 120_000_000 {
+		t.Fatalf("expected post-idle GetProcessUtilization since = 120000000, got %v", seenSince)
+	}
+}
+
+func TestFullSliceBracketRetryAndNoAdvanceOnPersistentRace(t *testing.T) {
+	const cidA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	sampleCall := 0
+	raceForever := false
+	device := &nvmlmock.Device{
+		GetSamplesFunc: func(nvmlapi.SamplingType, uint64) (nvmlapi.ValueType, []nvmlapi.Sample, nvmlapi.Return) {
+			sampleCall++
+			if raceForever {
+				// Every call returns a different slice -> bracket never stabilizes.
+				return nvmlapi.VALUE_TYPE_UNSIGNED_INT, []nvmlapi.Sample{
+					{TimeStamp: uint64(5_000_000 + sampleCall*200_000), SampleValue: encodeUint32(10)},
+				}, nvmlapi.SUCCESS
+			}
+			// Call 1 (before) sees [2.0s]; Call 2 (after) sees [2.0s, 2.2s] -> mismatch -> retry!
+			// Call 3 (retry before) and Call 4 (retry after) both see [2.0s, 2.2s] -> stable!
+			if sampleCall == 1 {
+				return nvmlapi.VALUE_TYPE_UNSIGNED_INT, []nvmlapi.Sample{
+					{TimeStamp: 2_000_000, SampleValue: encodeUint32(50)},
+				}, nvmlapi.SUCCESS
+			}
+			return nvmlapi.VALUE_TYPE_UNSIGNED_INT, []nvmlapi.Sample{
+				{TimeStamp: 2_000_000, SampleValue: encodeUint32(50)},
+				{TimeStamp: 2_200_000, SampleValue: encodeUint32(50)},
+			}, nvmlapi.SUCCESS
+		},
+		GetProcessUtilizationFunc: func(uint64) ([]nvmlapi.ProcessUtilizationSample, nvmlapi.Return) {
+			return nil, nvmlapi.ERROR_NOT_FOUND
+		},
+	}
+
+	mc, _, _ := newMultiContainerUtilTest(t, map[int]string{101: cidA}, device)
+	mc.utilizationLastSeenByGpu["GPU-UTIL-1"] = 1_800_000
+
+	// First collect: initial bracket races, immediate retry succeeds and advances cursor to 2_200_000.
+	mc.collect(
+		func() (int, nvmlapi.Return) { return 1, nvmlapi.SUCCESS },
+		func(int) (nvmlapi.Device, nvmlapi.Return) { return device, nvmlapi.SUCCESS },
+	)
+	if got := mc.utilizationLastSeenByGpu["GPU-UTIL-1"]; got != 2_200_000 {
+		t.Fatalf("cursor after successful retry = %d, want 2200000", got)
+	}
+	if got := len(device.GetProcessUtilizationCalls()); got != 2 {
+		t.Fatalf("GetProcessUtilization calls on 1 retry = %d, want 2", got)
+	}
+
+	// Second collect: persistent race -> cursor MUST remain unchanged at 2_200_000.
+	raceForever = true
+	mc.collect(
+		func() (int, nvmlapi.Return) { return 1, nvmlapi.SUCCESS },
+		func(int) (nvmlapi.Device, nvmlapi.Return) { return device, nvmlapi.SUCCESS },
+	)
+	if got := mc.utilizationLastSeenByGpu["GPU-UTIL-1"]; got != 2_200_000 {
+		t.Fatalf("cursor after persistent race = %d, want unchanged 2200000", got)
+	}
+}
+
+func TestMultiPidFullWindowWeightingAndSentinelRejection(t *testing.T) {
+	const (
+		cidA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		cidB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	)
+
+	device := &nvmlmock.Device{
+		GetSamplesFunc: func(nvmlapi.SamplingType, uint64) (nvmlapi.ValueType, []nvmlapi.Sample, nvmlapi.Return) {
+			// Full 1.0s window from 1.0s to 2.0s (200ms ticks).
+			return nvmlapi.VALUE_TYPE_UNSIGNED_INT, []nvmlapi.Sample{
+				{TimeStamp: 1_200_000, SampleValue: encodeUint32(80)},
+				{TimeStamp: 1_400_000, SampleValue: encodeUint32(80)},
+				{TimeStamp: 1_600_000, SampleValue: encodeUint32(80)},
+				{TimeStamp: 1_800_000, SampleValue: encodeUint32(80)},
+				{TimeStamp: 2_000_000, SampleValue: encodeUint32(80)},
+			}, nvmlapi.SUCCESS
+		},
+		GetProcessUtilizationFunc: func(uint64) ([]nvmlapi.ProcessUtilizationSample, nvmlapi.Return) {
+			// Two staggered PIDs ending at different ticks (1.4s and 2.0s), plus pid==0 and MaxUint32 sentinel.
+			return []nvmlapi.ProcessUtilizationSample{
+				{Pid: 0, TimeStamp: 2_000_000, SmUtil: 100},
+				{Pid: 101, TimeStamp: 1_400_000, SmUtil: 40, MemUtil: math.MaxUint32, EncUtil: 101, DecUtil: 10},
+				{Pid: 202, TimeStamp: 2_000_000, SmUtil: 60, MemUtil: 30},
+			}, nvmlapi.SUCCESS
+		},
+	}
+
+	mc, gmp, labels := newMultiContainerUtilTest(
+		t,
+		map[int]string{101: cidA, 202: cidB},
+		device,
+	)
+	mc.utilizationLastSeenByGpu["GPU-UTIL-1"] = 1_000_000
+	mc.collect(
+		func() (int, nvmlapi.Return) { return 1, nvmlapi.SUCCESS },
+		func(int) (nvmlapi.Device, nvmlapi.Return) { return device, nvmlapi.SUCCESS },
+	)
+
+	// Both PIDs get full 1.0s window weight (40*1.0=40, 60*1.0=60), NOT chained (40*0.4 + 60*0.6)!
+	if got := counterValue(t, gmp.SmUtil.WithLabelValues(labels[cidA]...)); math.Abs(got-40.0) > 1e-6 {
+		t.Fatalf("cidA SmUtil = %v, want 40.0 (full window)", got)
+	}
+	if got := counterValue(t, gmp.SmUtil.WithLabelValues(labels[cidB]...)); math.Abs(got-60.0) > 1e-6 {
+		t.Fatalf("cidB SmUtil = %v, want 60.0 (full window)", got)
+	}
+	// Unavailable sentinels (> 100, e.g. math.MaxUint32 and 101) must be omitted, never clamped to 100!
+	if got := counterValue(t, gmp.MemoryUtil.WithLabelValues(labels[cidA]...)); got != 0 {
+		t.Fatalf("cidA MemoryUtil with MaxUint32 sentinel = %v, want 0", got)
+	}
+	if got := counterValue(t, gmp.EncUtil.WithLabelValues(labels[cidA]...)); got != 0 {
+		t.Fatalf("cidA EncUtil with >100 value = %v, want 0", got)
+	}
+	if got := counterValue(t, gmp.DecUtil.WithLabelValues(labels[cidA]...)); math.Abs(got-10.0) > 1e-6 {
+		t.Fatalf("cidA DecUtil = %v, want 10.0", got)
+	}
+}
+
+func TestExtendedUtilizationBridgeCursorAndTimestampRegression(t *testing.T) {
+	const cidA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	var extSeenSince []uint64
+	gpuSamples := []nvmlapi.Sample{
+		{TimeStamp: 1_500_000, SampleValue: encodeUint32(10)},
+		{TimeStamp: 2_000_000, SampleValue: encodeUint32(10)},
+	}
+	extRecords := []nvmlapi.ProcessUtilizationInfo_v1{
+		{Pid: 101, TimeStamp: 2_000_000, OfaUtil: 25, JpgUtil: 15},
+	}
+
+	device := &nvmlmock.Device{
+		GetSamplesFunc: func(nvmlapi.SamplingType, uint64) (nvmlapi.ValueType, []nvmlapi.Sample, nvmlapi.Return) {
+			return nvmlapi.VALUE_TYPE_UNSIGNED_INT, gpuSamples, nvmlapi.SUCCESS
+		},
+		GetProcessUtilizationFunc: func(uint64) ([]nvmlapi.ProcessUtilizationSample, nvmlapi.Return) {
+			return nil, nvmlapi.ERROR_NOT_FOUND
+		},
+	}
+
+	mc, gmp, labels := newMultiContainerUtilTest(t, map[int]string{101: cidA}, device)
+	mc.bridge = &fakeNvmlBridge{
+		getExtUtilFn: func(_ string, since uint64) ([]nvmlapi.ProcessUtilizationInfo_v1, nvmlapi.Return) {
+			extSeenSince = append(extSeenSince, since)
+			return extRecords, nvmlapi.SUCCESS
+		},
+	}
+	mc.extendedUtilizationLastSeenByGpu["GPU-UTIL-1"] = 1_000_000
+
+	run := func() {
+		mc.collect(
+			func() (int, nvmlapi.Return) { return 1, nvmlapi.SUCCESS },
+			func(int) (nvmlapi.Device, nvmlapi.Return) { return device, nvmlapi.SUCCESS },
+		)
+	}
+
+	// Normal poll: window = 1.0s (1.0s -> 2.0s), Ofa += 25, Jpg += 15, cursor advances to 2_000_000.
+	run()
+	if got := counterValue(t, gmp.OfaUtil.WithLabelValues(labels[cidA]...)); math.Abs(got-25.0) > 1e-6 {
+		t.Fatalf("OfaUtil = %v, want 25.0", got)
+	}
+	if got := counterValue(t, gmp.JpgUtil.WithLabelValues(labels[cidA]...)); math.Abs(got-15.0) > 1e-6 {
+		t.Fatalf("JpgUtil = %v, want 15.0", got)
+	}
+	if len(extSeenSince) != 1 || extSeenSince[0] != 1_000_000 {
+		t.Fatalf("extSeenSince = %v, want [1000000]", extSeenSince)
+	}
+	if got := mc.extendedUtilizationLastSeenByGpu["GPU-UTIL-1"]; got != 2_000_000 {
+		t.Fatalf("ext cursor = %d, want 2000000", got)
+	}
+
+	// Driver reset / timestamp regression: newestTs drops to 500_000 < 2_000_000.
+	// Must re-prime cursor to 500_000 without adding negative/huge delta.
+	gpuSamples = []nvmlapi.Sample{
+		{TimeStamp: 500_000, SampleValue: encodeUint32(10)},
+	}
+	run()
+	if got := mc.extendedUtilizationLastSeenByGpu["GPU-UTIL-1"]; got != 500_000 {
+		t.Fatalf("ext cursor after regression = %d, want 500000", got)
+	}
+	if got := counterValue(t, gmp.OfaUtil.WithLabelValues(labels[cidA]...)); math.Abs(got-25.0) > 1e-6 {
+		t.Fatalf("OfaUtil after regression = %v, want unchanged 25.0", got)
+	}
+}
+
+func TestProcessUtilizationJitterSharedBracketAndMigMemoization(t *testing.T) {
+	const cidA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	gpuSampleCalls := 0
+	gpuSamples := []nvmlapi.Sample{
+		{TimeStamp: 1_180_000, SampleValue: encodeUint32(100)},
+		{TimeStamp: 1_350_000, SampleValue: encodeUint32(100)},
+		{TimeStamp: 1_680_000, SampleValue: encodeUint32(100)},
+		{TimeStamp: 2_000_000, SampleValue: encodeUint32(100)},
+	}
+	device := newBaseMockDevice("GPU-UTIL-1", "NVIDIA H100")
+	device.GetSamplesFunc = func(st nvmlapi.SamplingType, _ uint64) (nvmlapi.ValueType, []nvmlapi.Sample, nvmlapi.Return) {
+		if st == nvmlapi.GPU_UTILIZATION_SAMPLES {
+			gpuSampleCalls++
+			return nvmlapi.VALUE_TYPE_UNSIGNED_INT, gpuSamples, nvmlapi.SUCCESS
+		}
+		return nvmlapi.VALUE_TYPE_UNSIGNED_INT, nil, nvmlapi.ERROR_NOT_FOUND
+	}
+	device.GetProcessUtilizationFunc = func(uint64) ([]nvmlapi.ProcessUtilizationSample, nvmlapi.Return) {
+		return []nvmlapi.ProcessUtilizationSample{
+			{Pid: 101, TimeStamp: 2_000_000, SmUtil: 100},
+		}, nvmlapi.SUCCESS
+	}
+
+	mc, gmp, labels := newMultiContainerUtilTest(t, map[int]string{101: cidA}, device)
+	mc.cfg.CollectDeviceMetrics = true
+	mc.systemDriverVersionFn = func() (string, nvmlapi.Return) { return testDriverVersionNVML, nvmlapi.SUCCESS }
+	mc.systemCudaDriverVersionFn = func() (int, nvmlapi.Return) { return 12040, nvmlapi.SUCCESS }
+	mc.eventSetCreateFn = func() (nvmlapi.EventSet, nvmlapi.Return) { return nil, nvmlapi.ERROR_NOT_SUPPORTED }
+	mc.bridge = &fakeNvmlBridge{
+		getExtUtilFn: func(string, uint64) ([]nvmlapi.ProcessUtilizationInfo_v1, nvmlapi.Return) {
+			return []nvmlapi.ProcessUtilizationInfo_v1{
+				{Pid: 101, TimeStamp: 2_000_000, OfaUtil: 50},
+			}, nvmlapi.SUCCESS
+		},
+	}
+	mc.utilizationLastSeenByGpu["GPU-UTIL-1"] = 1_000_000
+	mc.extendedUtilizationLastSeenByGpu["GPU-UTIL-1"] = 1_000_000
+	mc.deviceStates["GPU-UTIL-1"] = newDeviceState(mc.devices["GPU-UTIL-1"])
+	mc.deviceStates["GPU-UTIL-1"].smUtil.lastSeenTs = 1_000_000
+	mc.deviceStates["GPU-UTIL-1"].primed = true
+
+	mc.collect(
+		func() (int, nvmlapi.Return) { return 1, nvmlapi.SUCCESS },
+		func(int) (nvmlapi.Device, nvmlapi.Return) { return device, nvmlapi.SUCCESS },
+	)
+
+	// Unified bracket makes ONLY 2 GetSamples(GPU_UTILIZATION_SAMPLES) calls (before + after)
+	// across GetProcessUtilization, GetProcessesUtilizationInfo, AND device fast-tier SM util!
+	if gpuSampleCalls != 2 {
+		t.Fatalf("GPU_UTILIZATION_SAMPLES calls per tick = %d, want 2 (unified bracket)", gpuSampleCalls)
+	}
+	if got := counterValue(t, gmp.SmUtil.WithLabelValues(labels[cidA]...)); math.Abs(got-100.0) > 1e-6 {
+		t.Fatalf("container SmUtil under [180,170,330,320]ms jitter = %v, want 100.0", got)
+	}
+	if got := counterValue(t, gmp.OfaUtil.WithLabelValues(labels[cidA]...)); math.Abs(got-50.0) > 1e-6 {
+		t.Fatalf("container OfaUtil under jitter = %v, want 50.0", got)
+	}
+
+	// Verify MIG fast-tier memoization: after tick 0 sees ERROR_NOT_SUPPORTED, tick 1..N make 0 proc-util calls.
+	migDev := newBaseMockDevice("GPU-MIG-MEMO", "NVIDIA H100 MIG")
+	procUtilCalls, extUtilCalls := 0, 0
+	migDev.GetSamplesFunc = func(nvmlapi.SamplingType, uint64) (nvmlapi.ValueType, []nvmlapi.Sample, nvmlapi.Return) {
+		return nvmlapi.VALUE_TYPE_UNSIGNED_INT, nil, nvmlapi.ERROR_NOT_SUPPORTED
+	}
+	migDev.GetUtilizationRatesFunc = func() (nvmlapi.Utilization, nvmlapi.Return) {
+		return nvmlapi.Utilization{Gpu: 10, Memory: 5}, nvmlapi.SUCCESS
+	}
+	migDev.GetEncoderUtilizationFunc = func() (uint32, uint32, nvmlapi.Return) {
+		return 0, 0, nvmlapi.ERROR_NOT_SUPPORTED
+	}
+	migDev.GetDecoderUtilizationFunc = func() (uint32, uint32, nvmlapi.Return) {
+		return 0, 0, nvmlapi.ERROR_NOT_SUPPORTED
+	}
+	migDev.GetProcessUtilizationFunc = func(uint64) ([]nvmlapi.ProcessUtilizationSample, nvmlapi.Return) {
+		procUtilCalls++
+		return nil, nvmlapi.ERROR_NOT_SUPPORTED
+	}
+	migDev.GetProcessesUtilizationInfoFunc = func() (nvmlapi.ProcessesUtilizationInfo, nvmlapi.Return) {
+		extUtilCalls++
+		return nvmlapi.ProcessesUtilizationInfo{}, nvmlapi.ERROR_NOT_SUPPORTED
+	}
+	mcMig, _ := newDeviceTestCollector(mc.cfg)
+	for i := 0; i < 4; i++ {
+		mcMig.collect(
+			func() (int, nvmlapi.Return) { return 1, nvmlapi.SUCCESS },
+			func(int) (nvmlapi.Device, nvmlapi.Return) { return migDev, nvmlapi.SUCCESS },
+		)
+	}
+	if procUtilCalls != 1 || extUtilCalls != 1 {
+		t.Fatalf("MIG memoization failed: procUtilCalls=%d extUtilCalls=%d across 4 ticks, want 1 and 1",
+			procUtilCalls, extUtilCalls)
+	}
+}
+
+func TestProcessUtilizationExcludesMpsServerDaemonDoubleCountAndMisattribution(t *testing.T) {
+	const (
+		cidIntra  = "1111111111111111111111111111111111111111111111111111111111111111"
+		cidServer = "2222222222222222222222222222222222222222222222222222222222222222"
+	)
+
+	device := &nvmlmock.Device{
+		GetComputeRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			return []nvmlapi.ProcessInfo{
+				{Pid: 100, UsedGpuMemory: 4096},
+				{Pid: 200, UsedGpuMemory: 4096},
+			}, nvmlapi.SUCCESS
+		},
+		GetMPSComputeRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			return []nvmlapi.ProcessInfo{{Pid: 101, UsedGpuMemory: 4096}}, nvmlapi.SUCCESS
+		},
+		GetProcessUtilizationFunc: func(uint64) ([]nvmlapi.ProcessUtilizationSample, nvmlapi.Return) {
+			// Driver reports BOTH nvidia-cuda-mps-server (100 & 200) and MPS client (101) at 60% SM.
+			return []nvmlapi.ProcessUtilizationSample{
+				{Pid: 100, TimeStamp: 2_000_000, SmUtil: 60},
+				{Pid: 101, TimeStamp: 2_000_000, SmUtil: 60},
+				{Pid: 200, TimeStamp: 2_000_000, SmUtil: 60},
+			}, nvmlapi.SUCCESS
+		},
+	}
+
+	mc, gmp := newMpsAttributionTest(t, []mpsTestProc{
+		{pid: 100, containerID: cidIntra, cmdline: []byte("/usr/bin/nvidia-cuda-mps-server\x00")},
+		{pid: 101, containerID: cidIntra, cmdline: []byte("/usr/bin/python3\x00worker.py\x00")},
+		{pid: 200, containerID: cidServer, cmdline: []byte("/usr/bin/nvidia-cuda-mps-server\x00")},
+	}, device)
+	mc.utilizationLastSeenByGpu["GPU-MPS-1"] = 1_000_000
+	mc.collect(
+		func() (int, nvmlapi.Return) { return 1, nvmlapi.SUCCESS },
+		func(int) (nvmlapi.Device, nvmlapi.Return) { return device, nvmlapi.SUCCESS },
+	)
+
+	// cidIntra must receive 60.0 (from client 101 only, NOT 120.0 double-counted with daemon 100!),
+	// and shared server cidServer must receive 0 series (never misattributed!).
+	vals := gatherCounterValues(t, gmp.SmUtil)
+	if len(vals) != 1 || math.Abs(vals[0]-60.0) > 1e-6 {
+		t.Fatalf("SmUtil series with MPS server + client records = %v, want [60]", vals)
+	}
+}

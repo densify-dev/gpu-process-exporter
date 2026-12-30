@@ -3,8 +3,16 @@
 package prometheus
 
 import (
+	"context"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/densify-dev/gpu-process-exporter/pkg/config"
 	"github.com/densify-dev/gpu-process-exporter/pkg/model"
 	"github.com/densify-dev/gpu-process-exporter/pkg/value"
 	clientprom "github.com/prometheus/client_golang/prometheus"
@@ -285,7 +293,7 @@ func TestSetMemoryValuesDoesNotResurrectZeroedContainer(t *testing.T) {
 	}
 	fp := value.Fingerprint(labels)
 
-	gmp.SetMemoryValues(labels, fp, 512, 128, 25, true, true)
+	gmp.SetMemoryValues(labels, fp, 512, 128, 25, true, true, true)
 	gmp.ZeroValues([]model.LabelFingerprint{{Labels: labels, Fingerprint: fp}})
 	memory := gmp.MemoryBytes.WithLabelValues(labels...)
 	footprint := gmp.MemoryFootprint.WithLabelValues(labels...)
@@ -297,7 +305,7 @@ func TestSetMemoryValuesDoesNotResurrectZeroedContainer(t *testing.T) {
 		gmp.ProtectedMemoryBytes.WithLabelValues(labels...) != protected {
 		t.Fatal("reconciliation removed zeroed memory series for a finished container")
 	}
-	gmp.SetMemoryValues(labels, fp, 256, 64, 12.5, true, true)
+	gmp.SetMemoryValues(labels, fp, 256, 64, 12.5, true, true, true)
 
 	for name, metric := range map[string]clientprom.Metric{
 		"MemoryBytes":          gmp.MemoryBytes.WithLabelValues(labels...),
@@ -359,22 +367,65 @@ func TestSetMemoryValuesDeletesProtectedMemoryWhenUnknown(t *testing.T) {
 		return count
 	}
 
-	gmp.SetMemoryValues(labels, fp, 512, 128, 25, true, true)
+	gmp.SetMemoryValues(labels, fp, 512, 128, 25, true, true, true)
 	if got := gaugeValue(t, protectedMemoryBytes.WithLabelValues(labels...)); got != 128 {
 		t.Fatalf("ProtectedMemoryBytes = %v, want 128", got)
 	}
 
-	gmp.SetMemoryValues(labels, fp, 512, 0, 25, true, false)
+	gmp.SetMemoryValues(labels, fp, 512, 0, 25, true, true, false)
 	if got := gatherCount(protectedMemoryBytes); got != 0 {
 		t.Fatalf("ProtectedMemoryBytes series count when unknown = %d, want 0", got)
 	}
 
-	gmp.SetMemoryValues(labels, fp, 512, 0, 25, true, true)
+	gmp.SetMemoryValues(labels, fp, 512, 0, 25, true, true, true)
 	if got := gatherCount(protectedMemoryBytes); got != 1 {
 		t.Fatalf("ProtectedMemoryBytes series count after recovery = %d, want 1", got)
 	}
 	if got := gaugeValue(t, protectedMemoryBytes.WithLabelValues(labels...)); got != 0 {
 		t.Fatalf("ProtectedMemoryBytes after recovery to zero = %v, want 0", got)
+	}
+}
+
+func TestSetMemoryValuesOmitsFootprintWhenDenominatorUnknown(t *testing.T) {
+	perDeviceLabels := []string{
+		LabelNode,
+		LabelNamespace,
+		LabelPod,
+		LabelContainer,
+		LabelContainerId,
+		LabelGpuAllocationType,
+		LabelGpuUuid,
+		LabelGpuModel,
+	}
+	gmp := &GpuMetricsProvider{
+		MemoryBytes:          testGaugeVec("test_unknown_fp_memory_bytes", perDeviceLabels),
+		MemoryFootprint:      testGaugeVec("test_unknown_fp_memory_footprint", perDeviceLabels),
+		ProtectedMemoryBytes: testGaugeVec("test_unknown_fp_protected_memory_bytes", perDeviceLabels),
+	}
+	labels := []string{
+		testNodeNamePrometheus,
+		testNamespacePrometheus,
+		testPodNamePrometheus,
+		testContainerNamePrometheus,
+		testContainerIDPrometheus,
+		model.K8sResource.String(),
+		testGpuUUIDPrometheus,
+		testModelNamePrometheus,
+	}
+	fp := value.Fingerprint(labels)
+
+	gmp.SetMemoryValues(labels, fp, 512, 0, 0, true, false, false)
+	if got := gaugeValue(t, gmp.MemoryBytes.WithLabelValues(labels...)); got != 512 {
+		t.Fatalf("MemoryBytes = %v, want 512", got)
+	}
+	reg := clientprom.NewRegistry()
+	reg.MustRegister(gmp.MemoryFootprint)
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(families) != 0 {
+		t.Fatalf("MemoryFootprint families = %d, want 0 when footprint unknown", len(families))
 	}
 }
 
@@ -410,4 +461,68 @@ func testGaugeVec(name string, labels []string) *clientprom.GaugeVec {
 
 func testCounterVec(name string, labels []string) *clientprom.CounterVec {
 	return clientprom.NewCounterVec(clientprom.CounterOpts{Name: name, Help: testHelpPrometheus}, labels)
+}
+
+func TestNewGpuMetricsProviderAndListenAndServeLifecycle(t *testing.T) {
+	RegisterBuildInfo()
+	gmp := NewGpuMetricsProvider()
+	gmp.DeviceCollector.Update(&DeviceSnapshot{
+		Devices: []DeviceTelemetry{
+			{
+				Node:             testNodeNamePrometheus,
+				GpuUuid:          testGpuUUIDPrometheus,
+				GpuModel:         testModelNamePrometheus,
+				MemoryTotalBytes: ValidFloat64(16 * 1024 * 1024 * 1024),
+			},
+		},
+	})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen ephemeral port: %v", err)
+	}
+	port := uint64(ln.Addr().(*net.TCPAddr).Port)
+	_ = ln.Close()
+
+	cfg := &config.Config{
+		ExporterPort:     port,
+		ExporterEndpoint: "/metrics",
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- gmp.ListenAndServe(ctx, cfg)
+	}()
+
+	url := "http://127.0.0.1:" + strconv.FormatUint(port, 10) + "/metrics"
+	var body string
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, reqErr := http.Get(url) //nolint:gosec
+		if reqErr == nil {
+			raw, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if readErr == nil && resp.StatusCode == http.StatusOK {
+				body = string(raw)
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !strings.Contains(body, MetricDeviceMemoryTotalBytesName) ||
+		!strings.Contains(body, "kubex_gpu_process_exporter_build_info") {
+		t.Fatalf("scraped /metrics missing expected series; len=%d", len(body))
+	}
+
+	cancel()
+	select {
+	case serveErr := <-errCh:
+		if serveErr != nil {
+			t.Fatalf("ListenAndServe shutdown error = %v", serveErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("ListenAndServe did not shut down within 3s")
+	}
 }

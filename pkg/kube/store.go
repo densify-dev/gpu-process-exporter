@@ -54,6 +54,7 @@ type Store struct {
 	stopCh           chan struct{}
 	stopOnce         sync.Once
 	cfg              *config.Config
+	purgeMu          sync.Mutex
 	gpuContainersMu  sync.RWMutex
 	gpuContainers    map[types.UID]map[string]*model.GpuContainer
 	cleanupScheduler *CleanupScheduler
@@ -100,7 +101,15 @@ func NewStoreFromConfig(
 	if err = verifyPodAccess(ctx, client); err != nil {
 		return nil, err
 	}
+	return NewStoreFromClient(ctx, client, cfg, gmp)
+}
 
+func NewStoreFromClient(
+	ctx context.Context,
+	client kubernetes.Interface,
+	cfg *config.Config,
+	gmp *prometheus.GpuMetricsProvider,
+) (*Store, error) {
 	store := &Store{
 		client:        client,
 		stopCh:        make(chan struct{}),
@@ -120,7 +129,7 @@ func NewStoreFromConfig(
 	)
 
 	store.informer = factory.Core().V1().Pods().Informer()
-	_, err = store.informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+	_, err := store.informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			store.reconcilePod(obj)
 		},
@@ -165,7 +174,24 @@ func (s *Store) Stop() {
 }
 
 func (s *Store) GetMapper() *process.Mapper {
+	if s == nil {
+		return nil
+	}
 	return s.mapper
+}
+
+// LockPurge serializes Prometheus metric reporting with TTL container purge so a container
+// popped by CleanupScheduler cannot have zombie series re-created by an in-flight poll.
+func (s *Store) LockPurge() {
+	if s != nil {
+		s.purgeMu.Lock()
+	}
+}
+
+func (s *Store) UnlockPurge() {
+	if s != nil {
+		s.purgeMu.Unlock()
+	}
 }
 
 //nolint:unparam
@@ -189,22 +215,72 @@ func (s *Store) GetMetricLabelsAndValues(
 	calculatedValues *model.CalculatedValues,
 	ok bool,
 ) {
+	containerLabels, perDeviceLabels, deviceLabelsFingerprint, calculatedValues, _, ok =
+		s.GetActiveMetricLabelsAndValues(gck, devInfo)
+	return
+}
+
+func (s *Store) GetActiveMetricLabelsAndValues(
+	gck *model.GpuContainerKey,
+	devInfo *model.DeviceInfo,
+) (
+	containerLabels []string,
+	perDeviceLabels []string,
+	deviceLabelsFingerprint uint64,
+	calculatedValues *model.CalculatedValues,
+	finished bool,
+	ok bool,
+) {
 	if s == nil || gck == nil || devInfo == nil {
 		return
 	}
+
+	// Zero-allocation read-lock fast path once DeviceModelFingerprint is initialized.
+	s.gpuContainersMu.RLock()
+	gc := s.gpuContainers[gck.PodUid][gck.ContainerId]
+	if gc == nil {
+		s.gpuContainersMu.RUnlock()
+		return
+	}
+	finished = !gc.FinishedAt.IsZero()
+	dmf := gc.DeviceLabels[devInfo.Uuid]
+	if dmf != nil && dmf.IsSet() {
+		containerLabels = dmf.ContainerLabels()
+		perDeviceLabels = dmf.PerDeviceLabels
+		deviceLabelsFingerprint = dmf.Fingerprint
+		calculatedValues = gc.GetCalculatedValues(devInfo)
+		s.gpuContainersMu.RUnlock()
+		return containerLabels, perDeviceLabels, deviceLabelsFingerprint, calculatedValues, finished, true
+	}
+	if finished {
+		// Never register new per-device label fingerprints after ZeroValues has already snapshotted the container.
+		s.gpuContainersMu.RUnlock()
+		return
+	}
+	s.gpuContainersMu.RUnlock()
+
 	s.gpuContainersMu.Lock()
 	defer s.gpuContainersMu.Unlock()
-	gc := s.gpuContainers[gck.PodUid][gck.ContainerId]
+	gc = s.gpuContainers[gck.PodUid][gck.ContainerId]
 	if gc == nil {
 		return
 	}
-	containerLabels = gc.GetContainerLabels()
-	dmf := gc.DeviceLabels[devInfo.Uuid]
+	finished = !gc.FinishedAt.IsZero()
+	dmf = gc.DeviceLabels[devInfo.Uuid]
+	if finished && (dmf == nil || !dmf.IsSet()) {
+		return
+	}
 	if dmf == nil {
 		dmf = &model.DeviceModelFingerprint{}
+		if gc.DeviceLabels == nil {
+			gc.DeviceLabels = make(map[string]*model.DeviceModelFingerprint)
+		}
 		gc.DeviceLabels[devInfo.Uuid] = dmf
 	}
-	dmf.ConditionallySet(devInfo.Uuid, devInfo.ModelName, containerLabels)
+	if !dmf.IsSet() {
+		dmf.ConditionallySet(devInfo.Uuid, devInfo.ModelName, gc.GetContainerLabels())
+	}
+	containerLabels = dmf.ContainerLabels()
 	perDeviceLabels, deviceLabelsFingerprint = dmf.PerDeviceLabels, dmf.Fingerprint
 	calculatedValues = gc.GetCalculatedValues(devInfo)
 	ok = true
@@ -311,6 +387,7 @@ func (s *Store) finishContainerAt(container *model.GpuContainer, finishedAt time
 		return
 	}
 	container.FinishedAt = finishedAt
+	container.CleanupFrom = time.Now()
 	if s.gmp != nil {
 		s.gmp.ZeroValues(ensureAllPerDeviceLabelFingerprints(container))
 	}

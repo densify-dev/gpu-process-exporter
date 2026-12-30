@@ -7,9 +7,16 @@ const (
 )
 
 type DeviceInfo struct {
-	Uuid      string
-	ModelName string
-	// TotalMemory is reported by NVML in bytes.
+	Uuid              string
+	ModelName         string
+	Index             int
+	DriverVersion     string
+	CudaDriverVersion string
+	PciBusId          string
+	Serial            string
+	Architecture      string
+	MigEnabled        bool
+	// TotalMemory is reported by NVML in bytes. Zero means unknown or restricted.
 	TotalMemory       uint64
 	AccountingEnabled bool
 }

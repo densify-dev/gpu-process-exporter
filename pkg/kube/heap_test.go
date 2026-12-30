@@ -10,6 +10,8 @@ import (
 	"github.com/densify-dev/gpu-process-exporter/pkg/model"
 	gpuprom "github.com/densify-dev/gpu-process-exporter/pkg/prometheus"
 	prom "github.com/prometheus/client_golang/prometheus"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -125,5 +127,50 @@ func newTestGpuContainer(podUID, containerID string, finishedAt time.Time) *mode
 			ContainerId: containerID,
 		},
 		FinishedAt: finishedAt,
+	}
+}
+
+func TestGracefulTerminationPastDeletionTimestampRetainsFullTtl(t *testing.T) {
+	store := newCleanupSchedulerTestStore()
+	scheduler := NewCleanupScheduler(store)
+	scheduler.ttl = 30 * time.Second
+	store.cleanupScheduler = scheduler
+
+	const (
+		podUID = types.UID("eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee")
+		cid    = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+	)
+	gc := &model.GpuContainer{
+		GpuContainerKey: &model.GpuContainerKey{PodUid: podUID, ContainerId: cid},
+		NodeName:        "node-a",
+		Namespace:       "ml",
+		PodName:         "vllm-graceful",
+		ContainerName:   "vllm",
+	}
+	store.gpuContainers[podUID] = map[string]*model.GpuContainer{cid: gc}
+
+	// DeletionTimestamp is 60s in the past (graceful drain exceeded 30s TTL before pod deletion arrived).
+	pastDelete := metav1.NewTime(time.Now().Add(-60 * time.Second))
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			UID:               podUID,
+			Name:              "vllm-graceful",
+			Namespace:         "ml",
+			DeletionTimestamp: &pastDelete,
+		},
+	}
+	store.finishDeletedPod(pod)
+
+	// Immediate purge MUST NOT delete the container even though FinishedAt (DeletionTimestamp) is 60s old!
+	scheduler.purge()
+	if _, ok := store.gpuContainers[podUID][cid]; !ok {
+		t.Fatal("gracefully terminated container was purged immediately instead of retaining zeroed gauges for full TTL")
+	}
+
+	// Advance expiration past TTL and verify clean purge.
+	scheduler.queued[gc.String()].expiresAt = time.Now().Add(-time.Second)
+	scheduler.purge()
+	if _, ok := store.gpuContainers[podUID][cid]; ok {
+		t.Fatal("container was not purged after full post-zeroing TTL elapsed")
 	}
 }
