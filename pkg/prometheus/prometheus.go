@@ -270,6 +270,32 @@ func (gmp *GpuMetricsProvider) DeleteProtectedMemoryUsage(labels []string, finge
 	}
 }
 
+func (gmp *GpuMetricsProvider) DeleteMemoryTotal(labels []string, fingerprint uint64) {
+	if gmp == nil {
+		return
+	}
+	gmp.zeroedMu.Lock()
+	defer gmp.zeroedMu.Unlock()
+	if !gmp.zeroedPerDevice[fingerprint] {
+		gmp.MemoryTotalBytes.DeleteLabelValues(labels...)
+	}
+}
+
+func (gmp *GpuMetricsProvider) DeleteCounterSeries(
+	cvec *prometheus.CounterVec,
+	labels []string,
+	fingerprint uint64,
+) {
+	if gmp == nil || cvec == nil {
+		return
+	}
+	gmp.zeroedMu.Lock()
+	defer gmp.zeroedMu.Unlock()
+	if !gmp.zeroedPerDevice[fingerprint] {
+		cvec.DeleteLabelValues(labels...)
+	}
+}
+
 func (gmp *GpuMetricsProvider) DeleteAccountingValues(labels []string) {
 	if gmp == nil {
 		return

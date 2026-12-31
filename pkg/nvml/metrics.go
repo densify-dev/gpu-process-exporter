@@ -17,6 +17,7 @@ import (
 	"github.com/densify-dev/gpu-process-exporter/pkg/process"
 	"github.com/densify-dev/gpu-process-exporter/pkg/prometheus"
 	"github.com/densify-dev/gpu-process-exporter/pkg/value"
+	clientprom "github.com/prometheus/client_golang/prometheus"
 )
 
 const (
@@ -44,6 +45,37 @@ type resolvedPid struct {
 	ok       bool
 }
 
+type reportedDeviceLabel struct {
+	uuid   string
+	labels []string
+}
+
+type containerUtilEngine int
+
+const (
+	containerUtilSm containerUtilEngine = iota
+	containerUtilMem
+	containerUtilEnc
+	containerUtilDec
+	containerUtilOfa
+	containerUtilJpg
+	containerUtilEngineCount
+)
+
+type containerEngineCounterState struct {
+	accumulated       float64
+	emitted           bool
+	published         bool
+	unavailableStreak uint64
+}
+
+type containerUtilState struct {
+	gck     model.GpuContainerKey
+	uuid    string
+	labels  []string
+	engines [containerUtilEngineCount]containerEngineCounterState
+}
+
 type MetricsCollector struct {
 	store                            *kube.Store
 	gmp                              *prometheus.GpuMetricsProvider
@@ -59,6 +91,9 @@ type MetricsCollector struct {
 	nvmlReinitFn                     func() nvml.Return
 	reportedMemory                   map[uint64][]string
 	reportedProtectedMemory          map[uint64][]string
+	reportedAccounting               map[uint64][]string
+	reportedMemoryTotal              map[uint64]reportedDeviceLabel
+	containerUtilStates              map[uint64]*containerUtilState
 	utilizationLastSeenByGpu         map[string]uint64
 	extendedUtilizationLastSeenByGpu map[string]uint64
 	defaultUtilSampleInterval        float64
@@ -448,6 +483,8 @@ func (mc *MetricsCollector) handleDeviceCountFailure(ret nvml.Return) {
 		}
 	}
 	mc.publishDeviceSnapshot()
+	mc.clearReportedMemoryTotals(nil)
+	mc.hidePublishedContainerUtilCounters(nil)
 	mc.reportMetrics(nil)
 	mc.tickCount++
 }
@@ -555,12 +592,20 @@ func (mc *MetricsCollector) collectDevice(
 	enrichedPids := make(map[uint32]bool)
 
 	regularScan := scanRunningProcessMemoryWithState(device, state)
+	if regularScan.invalidated {
+		state.markInvalidated(mc)
+		return sharedGpuSamples{}
+	}
 	protectedScan := mc.scanProtectedProcessMemoryWithState(
 		info.Uuid,
 		device,
 		state,
 		regularScan.hasMpsClients(),
 	)
+	if protectedScan.invalidated {
+		state.markInvalidated(mc)
+		return sharedGpuSamples{}
+	}
 	mpsActiveOnGpu := regularScan.hasMpsClients() || protectedScan.hasMpsClients()
 	soleMpsOwner := mc.soleMpsClientOwner(regularScan.mpsByPid, pidCache)
 	mpsClientPids := make(map[uint32]uint64, len(regularScan.mpsByPid)+len(protectedScan.mpsByPid))
@@ -937,6 +982,7 @@ func (mc *MetricsCollector) reportMetrics(
 
 	reportedMemory := make(map[uint64][]string, len(mc.reportedMemory))
 	reportedProtectedMemory := make(map[uint64][]string, len(mc.reportedProtectedMemory))
+	reportedAccounting := make(map[uint64][]string, len(mc.reportedAccounting))
 	for gck, perContainerMetrics := range currentMetrics {
 		for uuid, perDeviceMetrics := range perContainerMetrics {
 			mc.reportContainerDeviceMetrics(
@@ -945,6 +991,7 @@ func (mc *MetricsCollector) reportMetrics(
 				perDeviceMetrics,
 				reportedMemory,
 				reportedProtectedMemory,
+				reportedAccounting,
 			)
 		}
 	}
@@ -956,6 +1003,62 @@ func (mc *MetricsCollector) reportMetrics(
 		mc.gmp.DeleteProtectedMemoryUsage(labels, fingerprint)
 	}
 	mc.reportedProtectedMemory = reportedProtectedMemory
+	for _, labels := range mc.reportedAccounting {
+		mc.gmp.DeleteAccountingValues(labels)
+	}
+	mc.reportedAccounting = reportedAccounting
+	mc.reconcileUnavailableDeviceContainerSeries()
+}
+
+func (mc *MetricsCollector) reconcileUnavailableDeviceContainerSeries() {
+	isUnavailableDevice := func(uuid string) bool {
+		if mc.countFailed {
+			return true
+		}
+		if st := mc.deviceStates[uuid]; st != nil && st.invalidated {
+			return true
+		}
+		return mc.devices[uuid] == nil
+	}
+	mc.clearReportedMemoryTotals(isUnavailableDevice)
+	mc.hidePublishedContainerUtilCounters(isUnavailableDevice)
+	if mc.tickCount%pidCachePruneCadenceTicks == pidCachePruneCadenceTicks-1 {
+		mc.pruneContainerUtilStates()
+	}
+}
+
+func (mc *MetricsCollector) clearReportedMemoryTotals(shouldClear func(uuid string) bool) {
+	for fp, entry := range mc.reportedMemoryTotal {
+		if shouldClear == nil || shouldClear(entry.uuid) {
+			mc.gmp.DeleteMemoryTotal(entry.labels, fp)
+			delete(mc.reportedMemoryTotal, fp)
+		}
+	}
+}
+
+func (mc *MetricsCollector) hidePublishedContainerUtilCounters(shouldHide func(uuid string) bool) {
+	for fp, st := range mc.containerUtilStates {
+		if shouldHide != nil && !shouldHide(st.uuid) {
+			continue
+		}
+		for eng := containerUtilEngine(0); eng < containerUtilEngineCount; eng++ {
+			if st.engines[eng].published {
+				mc.gmp.DeleteCounterSeries(mc.containerUtilCounterVec(eng), st.labels, fp)
+				st.engines[eng].published = false
+			}
+		}
+	}
+}
+
+func (mc *MetricsCollector) pruneContainerUtilStates() {
+	if mc.store == nil || len(mc.containerUtilStates) == 0 {
+		return
+	}
+	for fp, st := range mc.containerUtilStates {
+		if !mc.store.HasContainer(&st.gck) {
+			delete(mc.containerUtilStates, fp)
+		}
+	}
 }
 
 func (mc *MetricsCollector) reportContainerDeviceMetrics(
@@ -964,7 +1067,11 @@ func (mc *MetricsCollector) reportContainerDeviceMetrics(
 	perDeviceMetrics *model.GpuContainerMetrics,
 	reportedMemory map[uint64][]string,
 	reportedProtectedMemory map[uint64][]string,
+	reportedAccounting map[uint64][]string,
 ) {
+	if st := mc.deviceStates[uuid]; st != nil && st.invalidated {
+		return
+	}
 	devInfo := mc.devices[uuid]
 	if devInfo == nil || mc.store == nil {
 		return
@@ -977,7 +1084,7 @@ func (mc *MetricsCollector) reportContainerDeviceMetrics(
 	if finished {
 		// Container has already been zeroed and staged for TTL purge: allow only final utilization
 		// counter increments on already-registered series without resurrecting live gauges.
-		mc.reportUtilizationMetrics(perDeviceLabels, perDeviceMetrics)
+		mc.reportUtilizationMetrics(gck, uuid, fingerprint, perDeviceLabels, perDeviceMetrics, true)
 		return
 	}
 
@@ -994,10 +1101,15 @@ func (mc *MetricsCollector) reportContainerDeviceMetrics(
 	footprintKnown := false
 	if totalMemory > 0 {
 		prometheus.SetValue(mc.gmp.MemoryTotalBytes, perDeviceLabels, totalMemory)
+		if mc.reportedMemoryTotal == nil {
+			mc.reportedMemoryTotal = make(map[uint64]reportedDeviceLabel)
+		}
+		mc.reportedMemoryTotal[fingerprint] = reportedDeviceLabel{uuid: uuid, labels: perDeviceLabels}
 		memoryFootprint = 100.0 * memory / totalMemory
 		footprintKnown = true
 	} else {
 		mc.gmp.MemoryTotalBytes.DeleteLabelValues(perDeviceLabels...)
+		delete(mc.reportedMemoryTotal, fingerprint)
 	}
 	memoryKnown := perDeviceMetrics.MemorySampled && !perDeviceMetrics.MemoryIncomplete
 	protectedMemoryKnown := perDeviceMetrics.ProtectedMemorySampled && !perDeviceMetrics.ProtectedMemoryIncomplete
@@ -1019,44 +1131,145 @@ func (mc *MetricsCollector) reportContainerDeviceMetrics(
 	if protectedMemoryKnown {
 		reportedProtectedMemory[fingerprint] = perDeviceLabels
 	}
-	mc.reportUtilizationMetrics(perDeviceLabels, perDeviceMetrics)
+	mc.reportUtilizationMetrics(gck, uuid, fingerprint, perDeviceLabels, perDeviceMetrics, false)
 	if devInfo.AccountingEnabled {
 		mc.reportAccountingMetrics(perDeviceLabels, perDeviceMetrics)
+		delete(mc.reportedAccounting, fingerprint)
+		if perDeviceMetrics.AccountingSampled {
+			reportedAccounting[fingerprint] = perDeviceLabels
+		}
+	}
+}
+
+func (mc *MetricsCollector) containerUtilCounterVec(eng containerUtilEngine) *clientprom.CounterVec {
+	if mc.gmp == nil {
+		return nil
+	}
+	switch eng {
+	case containerUtilSm:
+		return mc.gmp.SmUtil
+	case containerUtilMem:
+		return mc.gmp.MemoryUtil
+	case containerUtilEnc:
+		return mc.gmp.EncUtil
+	case containerUtilDec:
+		return mc.gmp.DecUtil
+	case containerUtilOfa:
+		return mc.gmp.OfaUtil
+	case containerUtilJpg:
+		return mc.gmp.JpgUtil
+	default:
+		return nil
 	}
 }
 
 func (mc *MetricsCollector) reportUtilizationMetrics(
+	gck *model.GpuContainerKey,
+	uuid string,
+	fingerprint uint64,
 	perDeviceLabels []string,
 	perDeviceMetrics *model.GpuContainerMetrics,
+	finished bool,
 ) {
 	var mediaUtilCond prometheus.ValueCondition = prometheus.PositiveValue
 	if mc.cfg != nil && mc.cfg.ReportZeroMediaUtilization {
 		mediaUtilCond = nil
 	}
-	smKnown := perDeviceMetrics.SmUtilKnown && !perDeviceMetrics.SmUtilInvalid
-	memKnown := perDeviceMetrics.MemUtilKnown && !perDeviceMetrics.MemUtilInvalid
-	encKnown := perDeviceMetrics.EncUtilKnown && !perDeviceMetrics.EncUtilInvalid
-	decKnown := perDeviceMetrics.DecUtilKnown && !perDeviceMetrics.DecUtilInvalid
-	ofaKnown := perDeviceMetrics.OfaUtilKnown && !perDeviceMetrics.OfaUtilInvalid
-	jpgKnown := perDeviceMetrics.JpgUtilKnown && !perDeviceMetrics.JpgUtilInvalid
 
-	if smKnown {
-		prometheus.AddValue(mc.gmp.SmUtil, perDeviceLabels, perDeviceMetrics.SmUtil)
+	if mc.containerUtilStates == nil {
+		mc.containerUtilStates = make(map[uint64]*containerUtilState)
 	}
-	if memKnown {
-		prometheus.AddValue(mc.gmp.MemoryUtil, perDeviceLabels, perDeviceMetrics.MemUtil)
+	st, ok := mc.containerUtilStates[fingerprint]
+	if !ok {
+		st = &containerUtilState{
+			gck:    *gck,
+			uuid:   uuid,
+			labels: perDeviceLabels,
+		}
+		mc.containerUtilStates[fingerprint] = st
+	} else {
+		st.uuid = uuid
+		st.labels = perDeviceLabels
 	}
-	if encKnown {
-		_ = prometheus.AddValueConditional(mc.gmp.EncUtil, perDeviceLabels, perDeviceMetrics.EncUtil, mediaUtilCond)
+
+	type engineSample struct {
+		eng     containerUtilEngine
+		known   bool
+		invalid bool
+		delta   float64
+		cond    prometheus.ValueCondition
 	}
-	if decKnown {
-		_ = prometheus.AddValueConditional(mc.gmp.DecUtil, perDeviceLabels, perDeviceMetrics.DecUtil, mediaUtilCond)
+	samples := [containerUtilEngineCount]engineSample{
+		{
+			eng:     containerUtilSm,
+			known:   perDeviceMetrics.SmUtilKnown,
+			invalid: perDeviceMetrics.SmUtilInvalid,
+			delta:   perDeviceMetrics.SmUtil,
+		},
+		{
+			eng:     containerUtilMem,
+			known:   perDeviceMetrics.MemUtilKnown,
+			invalid: perDeviceMetrics.MemUtilInvalid,
+			delta:   perDeviceMetrics.MemUtil,
+		},
+		{
+			eng:     containerUtilEnc,
+			known:   perDeviceMetrics.EncUtilKnown,
+			invalid: perDeviceMetrics.EncUtilInvalid,
+			delta:   perDeviceMetrics.EncUtil,
+			cond:    mediaUtilCond,
+		},
+		{
+			eng:     containerUtilDec,
+			known:   perDeviceMetrics.DecUtilKnown,
+			invalid: perDeviceMetrics.DecUtilInvalid,
+			delta:   perDeviceMetrics.DecUtil,
+			cond:    mediaUtilCond,
+		},
+		{
+			eng:     containerUtilOfa,
+			known:   perDeviceMetrics.OfaUtilKnown,
+			invalid: perDeviceMetrics.OfaUtilInvalid,
+			delta:   perDeviceMetrics.OfaUtil,
+			cond:    mediaUtilCond,
+		},
+		{
+			eng:     containerUtilJpg,
+			known:   perDeviceMetrics.JpgUtilKnown,
+			invalid: perDeviceMetrics.JpgUtilInvalid,
+			delta:   perDeviceMetrics.JpgUtil,
+			cond:    mediaUtilCond,
+		},
 	}
-	if ofaKnown {
-		_ = prometheus.AddValueConditional(mc.gmp.OfaUtil, perDeviceLabels, perDeviceMetrics.OfaUtil, mediaUtilCond)
-	}
-	if jpgKnown {
-		_ = prometheus.AddValueConditional(mc.gmp.JpgUtil, perDeviceLabels, perDeviceMetrics.JpgUtil, mediaUtilCond)
+
+	stalenessTicks := mc.utilStalenessTicks()
+	for _, s := range samples {
+		cvec := mc.containerUtilCounterVec(s.eng)
+		if cvec == nil {
+			continue
+		}
+		es := &st.engines[s.eng]
+		if s.known && !s.invalid {
+			es.unavailableStreak = 0
+			if es.emitted || s.cond == nil || s.cond(s.delta) {
+				es.accumulated += s.delta
+				es.emitted = true
+				if !es.published {
+					prometheus.AddValue(cvec, perDeviceLabels, es.accumulated)
+					es.published = true
+				} else {
+					prometheus.AddValue(cvec, perDeviceLabels, s.delta)
+				}
+			}
+			continue
+		}
+		if !finished && es.published {
+			es.unavailableStreak++
+			if es.unavailableStreak > stalenessTicks {
+				mc.gmp.DeleteCounterSeries(cvec, perDeviceLabels, fingerprint)
+				es.published = false
+			}
+		}
 	}
 }
 

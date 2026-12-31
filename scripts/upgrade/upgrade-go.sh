@@ -38,7 +38,8 @@ done
 
 install_latest_go() {
     local remote_version="$1"
-    local arch remote_file work_folder filename
+    local expected_sha256="${2:-}"
+    local arch remote_file work_folder filename extracted_version backup=""
 
     case "$(uname -m)" in
         x86_64|amd64) arch="amd64" ;;
@@ -61,21 +62,59 @@ install_latest_go() {
         echo "Downloaded file ${filename} does not exist" >&2
         exit 1
     fi
-    sudo rm -rf "${GO_TARGET}"
+    if [[ -n "${expected_sha256}" ]] && command -v sha256sum >/dev/null 2>&1; then
+        echo "${expected_sha256}  ${filename}" | sha256sum -c - >/dev/null
+    fi
+
+    # Extract and verify the new toolchain BEFORE touching the existing /usr/local/go installation.
     tar -C "${work_folder}" -xzf "${filename}"
-    sudo mv "${work_folder}/go" "${GO_TARGET}"
+    if [[ ! -x "${work_folder}/go/bin/go" ]]; then
+        echo "Extracted archive does not contain a runnable go binary" >&2
+        exit 1
+    fi
+    extracted_version="$("${work_folder}/go/bin/go" version | awk '{print $3}')"
+    if [[ "${extracted_version}" != "${remote_version}" ]]; then
+        echo "Extracted Go version (${extracted_version}) does not match expected (${remote_version})" >&2
+        exit 1
+    fi
+
+    if [[ -e "${GO_TARGET}" ]]; then
+        backup="${GO_TARGET}.bak.$$"
+        sudo rm -rf "${backup}"
+        sudo mv "${GO_TARGET}" "${backup}"
+    fi
+    if ! sudo mv "${work_folder}/go" "${GO_TARGET}"; then
+        if [[ -n "${backup}" && -e "${backup}" ]]; then
+            sudo mv "${backup}" "${GO_TARGET}" || true
+        fi
+        echo "Failed to move extracted Go toolchain into ${GO_TARGET}" >&2
+        exit 1
+    fi
+    if [[ -n "${backup}" ]]; then
+        sudo rm -rf "${backup}"
+    fi
     echo "Go upgraded to ${remote_version} in ${GO_TARGET}."
 }
 
 echo "==> Checking latest stable Go release at https://go.dev/dl/?mode=json"
-LATEST_GO_RAW="$(curl -fsSL "https://go.dev/dl/?mode=json" | python3 -c '
+HOST_ARCH="$(uname -m)"
+read -r LATEST_GO_RAW LATEST_GO_SHA256 < <(curl -fsSL "https://go.dev/dl/?mode=json" | python3 -c '
 import json, sys
+arch_raw = sys.argv[1]
+arch = "amd64" if arch_raw in ("x86_64", "amd64") else ("arm64" if arch_raw in ("aarch64", "arm64") else "")
 for rel in json.load(sys.stdin):
     if rel.get("stable"):
-        print(rel["version"])
+        ver = rel["version"]
+        sha = ""
+        target = f"{ver}.linux-{arch}.tar.gz"
+        for f in rel.get("files", []):
+            if f.get("filename") == target:
+                sha = f.get("sha256", "")
+                break
+        print(ver, sha)
         sys.exit(0)
 sys.exit(1)
-')"
+' "${HOST_ARCH}")
 LATEST_GO="${LATEST_GO_RAW#go}"
 LATEST_MINOR="$(echo "${LATEST_GO}" | awk -F. '{print $1 "." $2}')"
 
@@ -95,7 +134,7 @@ if [[ "${INSTALL_ONLY}" == "true" ]]; then
         echo "[DRY-RUN] Would install Go ${LATEST_GO_RAW} into ${GO_TARGET} (current: ${LOCAL_GO:-none})."
         exit 0
     fi
-    install_latest_go "${LATEST_GO_RAW}"
+    install_latest_go "${LATEST_GO_RAW}" "${LATEST_GO_SHA256:-}"
     exit 0
 fi
 
@@ -111,7 +150,7 @@ if [[ "${LOCAL_GO}" != "${LATEST_GO}" ]]; then
     if [[ "${DRY_RUN}" == "true" ]]; then
         echo "  [DRY-RUN] Local Go is outdated (${LOCAL_GO:-none} -> ${LATEST_GO}). Would require --run-sudo-upgrade or --install-only."
     elif [[ "${RUN_SUDO_UPGRADE}" == "true" ]]; then
-        install_latest_go "${LATEST_GO_RAW}"
+        install_latest_go "${LATEST_GO_RAW}" "${LATEST_GO_SHA256:-}"
         LOCAL_GO="$(go version | awk '{print $3}' | sed 's/^go//')"
         if [[ "${LOCAL_GO}" != "${LATEST_GO}" ]]; then
             echo "ERROR: Local Go is still ${LOCAL_GO} after install (expected ${LATEST_GO})." >&2

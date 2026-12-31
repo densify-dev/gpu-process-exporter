@@ -42,50 +42,132 @@ def detect_gh_repo() -> str:
     return DEFAULT_REPO
 
 
+HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+SEMVER_RE = re.compile(
+    r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$"
+)
+DOCKER_VARIANT_RE = re.compile(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?-([A-Za-z][A-Za-z0-9._-]*)$")
+SEMVER_PRERELEASE_PREFIXES = (
+    "alpha",
+    "beta",
+    "rc",
+    "pre",
+    "dev",
+    "snapshot",
+    "nightly",
+    "canary",
+    "next",
+)
+
+
 def fetch_dependabot_prs(repo: str) -> list[dict]:
     res = subprocess.run(
         [
             "gh",
-            "pr",
-            "list",
-            "--repo",
-            repo,
-            "--state",
-            "open",
-            "--json",
-            "number,title,author,headRefName,url",
+            "api",
+            "--paginate",
+            "--slurp",
+            f"repos/{repo}/pulls?state=open&per_page=100",
         ],
         capture_output=True,
         text=True,
         check=True,
     )
-    prs = json.loads(res.stdout)
-    return [
-        pr
-        for pr in prs
-        if "dependabot" in (pr.get("author", {}).get("login") or "").lower()
-    ]
+    pages = json.loads(res.stdout) if res.stdout.strip() else []
+    prs = [pr for page in pages for pr in page]
+    result: list[dict] = []
+    for pr in prs:
+        login = (pr.get("user") or {}).get("login") or ""
+        if "dependabot" not in login.lower():
+            continue
+        result.append(
+            {
+                "number": pr["number"],
+                "title": pr["title"],
+                "author": {"login": login},
+                "headRefName": (pr.get("head") or {}).get("ref", ""),
+                "url": pr["html_url"],
+            }
+        )
+    return result
 
 
-def parse_semver(ver: str) -> tuple[int, ...] | None:
-    v = ver.lstrip("v")
-    m = re.match(r"^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-(\d+))?", v)
+def _is_prerelease_suffix(suffix: str) -> bool:
+    first = suffix.split(".", 1)[0].lower()
+    if first.isdigit():
+        return True
+    return any(
+        first == p or (first.startswith(p) and len(first) > len(p) and first[len(p)].isdigit())
+        for p in SEMVER_PRERELEASE_PREFIXES
+    )
+
+
+def _parse_docker_variant_tag(ver: str) -> tuple[tuple[int, int, int], str] | None:
+    if HEX_SHA_RE.match(ver):
+        return None
+    m = DOCKER_VARIANT_RE.match(ver)
     if not m:
         return None
-    parts = [int(p) for p in m.groups() if p is not None]
-    return tuple(parts)
+    suffix = m.group(4)
+    if _is_prerelease_suffix(suffix):
+        return None
+    major = int(m.group(1))
+    minor = int(m.group(2)) if m.group(2) is not None else 0
+    patch = int(m.group(3)) if m.group(3) is not None else 0
+    return (major, minor, patch), suffix
+
+
+def parse_semver(
+    ver: str,
+) -> tuple[int, int, int, int, tuple[tuple[int, int | str], ...]] | None:
+    """Parse strict SemVer 2.0.0 into a total-order comparison key.
+
+    Tuple layout: (major, minor, patch, is_final, prerelease_ids)
+    - is_final is 1 for final releases and 0 for prereleases (so final > prerelease).
+    - Each prerelease identifier is (0, int(id)) if numeric else (1, id) per SemVer 2.0.0 §11.4.3.
+    - Hex commit SHAs (7-40 hex chars) are rejected and return None.
+    """
+    if HEX_SHA_RE.match(ver):
+        return None
+    m = SEMVER_RE.match(ver)
+    if not m:
+        return None
+    major = int(m.group(1))
+    minor = int(m.group(2)) if m.group(2) is not None else 0
+    patch = int(m.group(3)) if m.group(3) is not None else 0
+    prerelease = m.group(4)
+    if prerelease is None:
+        return (major, minor, patch, 1, ())
+    ids: list[tuple[int, int | str]] = []
+    for ident in prerelease.split("."):
+        if not ident:
+            return None
+        if ident.isdigit():
+            ids.append((0, int(ident)))
+        else:
+            ids.append((1, ident))
+    return (major, minor, patch, 0, tuple(ids))
 
 
 def version_covers(current: str, target: str) -> bool:
-    if current.lstrip("v") == target.lstrip("v"):
+    if current == target:
         return True
-    cur_t = parse_semver(current)
-    tgt_t = parse_semver(target)
-    if cur_t is not None and tgt_t is not None:
-        max_len = max(len(cur_t), len(tgt_t))
-        cur_p = cur_t + (0,) * (max_len - len(cur_t))
-        tgt_p = tgt_t + (0,) * (max_len - len(tgt_t))
-        return cur_p >= tgt_p
+    if HEX_SHA_RE.match(current) or HEX_SHA_RE.match(target):
+        return False
+
+    cur_docker = _parse_docker_variant_tag(current)
+    tgt_docker = _parse_docker_variant_tag(target)
+    if cur_docker is not None or tgt_docker is not None:
+        if cur_docker is None or tgt_docker is None:
+            return False
+        cur_num, cur_variant = cur_docker
+        tgt_num, tgt_variant = tgt_docker
+        return cur_variant == tgt_variant and cur_num >= tgt_num
+
+    cur_sv = parse_semver(current)
+    tgt_sv = parse_semver(target)
+    if cur_sv is not None and tgt_sv is not None:
+        return cur_sv >= tgt_sv
     return False
 
 

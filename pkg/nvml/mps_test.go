@@ -613,3 +613,62 @@ func TestConfComputeMultiGpuProtectedPcieSettingsKeepsProtectedScanEnabled(t *te
 		t.Fatalf("ProtectedMemoryBytes with MultiGpuMode=PROTECTED_PCIE = %v, want 2048", got)
 	}
 }
+
+func TestRunningProcessScanInvalidatingErrorInvalidatesDeviceAndSkipsMetrics(t *testing.T) {
+	const cidA = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+	procRet := nvmlapi.SUCCESS
+	utilCalls := 0
+	device := &nvmlmock.Device{
+		GetComputeRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			if procRet != nvmlapi.SUCCESS {
+				return nil, procRet
+			}
+			return []nvmlapi.ProcessInfo{{Pid: 951, UsedGpuMemory: 4096}}, nvmlapi.SUCCESS
+		},
+		GetMPSComputeRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			return nil, nvmlapi.ERROR_NOT_SUPPORTED
+		},
+		GetProcessUtilizationFunc: func(uint64) ([]nvmlapi.ProcessUtilizationSample, nvmlapi.Return) {
+			utilCalls++
+			return nil, nvmlapi.ERROR_NOT_FOUND
+		},
+	}
+
+	mc, gmp := newMpsAttributionTest(t, []mpsTestProc{
+		{pid: 951, containerID: cidA, cmdline: []byte("/usr/bin/python3\x00")},
+	}, device)
+	run := func() {
+		mc.collect(
+			func() (int, nvmlapi.Return) { return 1, nvmlapi.SUCCESS },
+			func(int) (nvmlapi.Device, nvmlapi.Return) { return device, nvmlapi.SUCCESS },
+		)
+	}
+
+	// Healthy poll publishes device capacity and container memory.
+	run()
+	if got := gatherSeriesByContainer(t, gmp.MemoryBytes)[cidA]; got != 4096 {
+		t.Fatalf("healthy MemoryBytes = %v, want 4096", got)
+	}
+	if _, ok := gatherDeviceFamilies(t, gmp.DeviceCollector)[gpuprom.MetricDeviceMemoryTotalBytesName]; !ok {
+		t.Fatal("expected device MemoryTotalBytes on healthy poll")
+	}
+
+	// Running-process query returning ERROR_RESET_REQUIRED must invalidate state immediately,
+	// skip utilization queries on this tick, omit device capacity, and clear container memory gauges.
+	utilBefore := utilCalls
+	procRet = nvmlapi.ERROR_RESET_REQUIRED
+	run()
+	if utilCalls != utilBefore {
+		t.Fatalf("GetProcessUtilization calls after process-scan ERROR_RESET_REQUIRED = %d, want 0",
+			utilCalls-utilBefore)
+	}
+	if _, ok := gatherDeviceFamilies(t, gmp.DeviceCollector)[gpuprom.MetricDeviceMemoryTotalBytesName]; ok {
+		t.Fatal("device MemoryTotalBytes must be omitted when running-process scan returns ERROR_RESET_REQUIRED")
+	}
+	if got := gatherSeriesByContainer(t, gmp.MemoryBytes); len(got) != 0 {
+		t.Fatalf("container MemoryBytes after process-scan invalidation = %+v, want empty", got)
+	}
+	if got := gatherSeriesByContainer(t, gmp.MemoryTotalBytes); len(got) != 0 {
+		t.Fatalf("container MemoryTotalBytes after process-scan invalidation = %+v, want empty", got)
+	}
+}

@@ -2002,3 +2002,96 @@ func TestLongPollIntervalCapsNoEvictionHorizonBelowRingBuffer(t *testing.T) {
 		t.Fatalf("SM util across 12s evicted span at 6s poll = %v (ok=%v), want bounded 100.0", got, ok)
 	}
 }
+
+func TestPerFieldInvalidatingErrorInFieldBatchInvalidatesDevice(t *testing.T) {
+	cfg := &config.Config{
+		NodeName:                  testNodeNameNVML,
+		HostProcMountPoint:        t.TempDir(),
+		DriverPollInterval:        time.Second,
+		DeviceMetricsPollInterval: time.Second,
+		CollectDeviceMetrics:      true,
+	}
+	dev := newBaseMockDevice("GPU-FIELD-FAULT", testH100ModelName)
+	fieldFault := false
+	dev.GetFieldValuesFunc = func(values []nvmlapi.FieldValue) nvmlapi.Return {
+		for i := range values {
+			if fieldFault {
+				if values[i].FieldId == nvmlapi.FI_DEV_GPU_TEMP {
+					values[i].NvmlReturn = uint32(nvmlapi.ERROR_RESET_REQUIRED)
+					continue
+				}
+				// Spurious NOT_SUPPORTED on another field in a faulted batch must NOT prune activeFields!
+				values[i].NvmlReturn = uint32(nvmlapi.ERROR_NOT_SUPPORTED)
+				continue
+			}
+			values[i].NvmlReturn = uint32(nvmlapi.SUCCESS)
+			values[i].ValueType = uint32(nvmlapi.VALUE_TYPE_UNSIGNED_INT)
+			switch values[i].FieldId {
+			case nvmlapi.FI_DEV_GPU_TEMP:
+				values[i].Value = encodeUint32(65)
+			case nvmlapi.FI_DEV_POWER_AVERAGE:
+				values[i].Value = encodeUint32(250_000)
+			default:
+				values[i].NvmlReturn = uint32(nvmlapi.ERROR_NOT_SUPPORTED)
+			}
+		}
+		return nvmlapi.SUCCESS
+	}
+	dev.GetSamplesFunc = func(nvmlapi.SamplingType, uint64) (nvmlapi.ValueType, []nvmlapi.Sample, nvmlapi.Return) {
+		return nvmlapi.VALUE_TYPE_UNSIGNED_INT, nil, nvmlapi.ERROR_NOT_SUPPORTED
+	}
+	dev.GetTotalEnergyConsumptionFunc = func() (uint64, nvmlapi.Return) {
+		return 0, nvmlapi.ERROR_NOT_SUPPORTED
+	}
+	dev.GetPowerUsageFunc = func() (uint32, nvmlapi.Return) {
+		return 0, nvmlapi.ERROR_NOT_SUPPORTED
+	}
+	dev.GetViolationStatusFunc = func(nvmlapi.PerfPolicyType) (nvmlapi.ViolationTime, nvmlapi.Return) {
+		return nvmlapi.ViolationTime{}, nvmlapi.ERROR_NOT_SUPPORTED
+	}
+	dev.GetUtilizationRatesFunc = func() (nvmlapi.Utilization, nvmlapi.Return) {
+		return nvmlapi.Utilization{Gpu: 50, Memory: 25}, nvmlapi.SUCCESS
+	}
+
+	mc, gmp := newDeviceTestCollector(cfg)
+	run := func() {
+		mc.collect(
+			func() (int, nvmlapi.Return) { return 1, nvmlapi.SUCCESS },
+			func(int) (nvmlapi.Device, nvmlapi.Return) { return dev, nvmlapi.SUCCESS },
+		)
+	}
+
+	run()
+	families := gatherDeviceFamilies(t, gmp.DeviceCollector)
+	if got, ok := metricSingleValue(t, families, gpuprom.MetricDeviceTemperatureCelsiusName); !ok || got != 65 {
+		t.Fatalf("healthy temperature = %v (ok=%v), want 65", got, ok)
+	}
+
+	// GetFieldValues returns SUCCESS overall while FI_DEV_GPU_TEMP entry reports ERROR_RESET_REQUIRED:
+	// device must be invalidated immediately and all live telemetry omitted.
+	fieldFault = true
+	run()
+	families = gatherDeviceFamilies(t, gmp.DeviceCollector)
+	for _, omitted := range []string{
+		gpuprom.MetricDeviceTemperatureCelsiusName,
+		gpuprom.MetricDevicePowerUsageWattsName,
+		gpuprom.MetricDeviceMemoryTotalBytesName,
+		gpuprom.MetricDeviceInfoName,
+		gpuprom.MetricDeviceSmUtilName,
+	} {
+		if _, ok := families[omitted]; ok {
+			t.Fatalf("metric %s must be omitted after per-field ERROR_RESET_REQUIRED", omitted)
+		}
+	}
+
+	// Recover on next tick: temperature and power both return intact and SM resumes monotonically > 50!
+	fieldFault = false
+	run()
+	families = gatherDeviceFamilies(t, gmp.DeviceCollector)
+	if got, ok := metricSingleValue(t, families, gpuprom.MetricDevicePowerUsageWattsName); !ok || got != 250 {
+		t.Fatalf("recovered power after per-field fault = %v (ok=%v), want 250", got, ok)
+	}
+	if got, ok := metricSingleValue(t, families, gpuprom.MetricDeviceSmUtilName); !ok || got <= 50 {
+		t.Fatalf("recovered SM util after per-field fault = %v (ok=%v), want > 50", got, ok)
+	}
+}

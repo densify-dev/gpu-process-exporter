@@ -20,6 +20,7 @@ type processMemoryScan struct {
 	nonMpsByPid map[uint32]uint64
 	mpsByPid    map[uint32]uint64
 	complete    bool
+	invalidated bool
 }
 
 func (mc *MetricsCollector) isConfComputeDisabled() bool {
@@ -95,6 +96,9 @@ func scanRunningProcessMemoryWithState(device nvml.Device, state *deviceState) p
 		compute, computeStatus = device.GetComputeRunningProcesses()
 		if computeStatus == nvml.SUCCESS {
 			addRunningProcessMemory(scan.nonMpsByPid, compute)
+		} else if isDeviceInvalidatingError(computeStatus) {
+			scan.invalidated = true
+			return scan
 		} else if state != nil && isPermanentUnsupported(computeStatus) {
 			state.caps.computeProcsUnsupported = true
 		}
@@ -106,6 +110,9 @@ func scanRunningProcessMemoryWithState(device nvml.Device, state *deviceState) p
 		graphics, graphicsStatus = device.GetGraphicsRunningProcesses()
 		if graphicsStatus == nvml.SUCCESS {
 			addRunningProcessMemory(scan.nonMpsByPid, graphics)
+		} else if isDeviceInvalidatingError(graphicsStatus) {
+			scan.invalidated = true
+			return scan
 		} else if state != nil && isPermanentUnsupported(graphicsStatus) {
 			state.caps.graphicsProcsUnsupported = true
 		}
@@ -117,6 +124,9 @@ func scanRunningProcessMemoryWithState(device nvml.Device, state *deviceState) p
 		mps, mpsStatus = device.GetMPSComputeRunningProcesses()
 		if mpsStatus == nvml.SUCCESS {
 			addRunningProcessMemory(scan.mpsByPid, mps)
+		} else if isDeviceInvalidatingError(mpsStatus) {
+			scan.invalidated = true
+			return scan
 		} else if state != nil && isPermanentUnsupported(mpsStatus) {
 			state.caps.mpsProcsUnsupported = true
 		}
@@ -169,7 +179,9 @@ func (mc *MetricsCollector) scanProtectedProcessMemoryWithState(
 	// Legacy go-nvml fallback (hardcodes COMPUTE mode).
 	processDetails, ret := device.GetRunningProcessDetailList()
 	if ret != nvml.SUCCESS {
-		if state != nil && isPermanentUnsupported(ret) {
+		if isDeviceInvalidatingError(ret) {
+			scan.invalidated = true
+		} else if state != nil && isPermanentUnsupported(ret) {
 			state.caps.legacyDetailUnsupported = true
 		}
 		return scan
@@ -217,6 +229,10 @@ func (mc *MetricsCollector) scanProtectedViaBridge(
 			}
 			addProtectedDetailMemory(target, details)
 			continue
+		}
+		if isDeviceInvalidatingError(ret) {
+			scan.invalidated = true
+			return true
 		}
 		if isProtectedDetailModeUnsupported(mode, ret, computeSucceeded, hasMpsClients) {
 			if state != nil {

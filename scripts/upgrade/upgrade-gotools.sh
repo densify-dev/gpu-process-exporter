@@ -17,10 +17,12 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
     exit 0
 fi
 
+CURRENT_GO_VERSION="$(go version 2>/dev/null | awk '{print $3}' || true)"
+
 upgrade_go_tool() {
     local package_path="${1}"
     local binary_name="${2:-${package_path##*/}}"
-    local bin_path mod_path local_version remote_version
+    local bin_path meta="" built_go="" mod_path="" local_version="" remote_version=""
 
     # 1. Check if binary is installed
     bin_path="$(command -v "${binary_name}" 2>/dev/null || true)"
@@ -31,8 +33,10 @@ upgrade_go_tool() {
         return
     fi
 
-    # 2. Extract module path and local version from the installed binary
-    read -r mod_path local_version < <(go version -m "${bin_path}" | awk '$1 == "mod" {print $2, $3}')
+    # 2. Extract compiler Go version, module path, and local version from the installed binary
+    meta="$(go version -m "${bin_path}" 2>/dev/null || true)"
+    built_go="$(awk 'NR == 1 {print $2}' <<< "${meta}" || true)"
+    read -r mod_path local_version < <(awk '$1 == "mod" {print $2, $3; exit}' <<< "${meta}") || true
 
     if [[ -z "${mod_path}" ]]; then
         echo "Warning: could not determine module path for ${binary_name}. Reinstalling..."
@@ -47,12 +51,15 @@ upgrade_go_tool() {
         return 1
     fi
 
-    # 4. Compare and install
+    # 4. Compare module version AND compiler Go toolchain version (e.g., golangci-lint rejects older Go builds)
     if [[ "${local_version}" != "${remote_version}" && "v${local_version}" != "${remote_version}" ]]; then
         echo "Upgrading ${binary_name} (${local_version} -> ${remote_version})..."
         go install "${package_path}@latest"
+    elif [[ -n "${CURRENT_GO_VERSION}" && "${built_go}" != "${CURRENT_GO_VERSION}" ]]; then
+        echo "Rebuilding ${binary_name} (${local_version}) with ${CURRENT_GO_VERSION} (was built with ${built_go:-unknown})..."
+        go install "${package_path}@latest"
     else
-        echo "${binary_name} is up to date (${local_version})."
+        echo "${binary_name} is up to date (${local_version}, ${built_go})."
     fi
 }
 

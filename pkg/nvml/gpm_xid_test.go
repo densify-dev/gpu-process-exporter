@@ -1382,3 +1382,68 @@ func testXidWaitUnknownRebuildsEventSet(t *testing.T) {
 		t.Fatalf("XID counter on rebuilt EventSet = %v (ok=%v), want 1", got, ok)
 	}
 }
+
+func TestXidRebuildBackoffDoesNotLivelockWhenFirstRebuildAlsoFails(t *testing.T) {
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	cfg := &config.Config{
+		NodeName:                  testNodeNameNVML,
+		HostProcMountPoint:        t.TempDir(),
+		DriverPollInterval:        time.Second,
+		DeviceMetricsPollInterval: 5 * time.Second, // slowPollTicks() == 5 (> 1)
+		CollectDeviceMetrics:      true,
+	}
+	dev := newBaseMockDevice("GPU-XID-BACKOFF", "NVIDIA H100")
+	dev.RegisterEventsFunc = func(uint64, nvmlapi.EventSet) nvmlapi.Return { return nvmlapi.SUCCESS }
+
+	mc, gmp := newDeviceTestCollector(cfg)
+	setIdx := 0
+	waitCallsBySet := make(map[int]int)
+	delivered := false
+	mc.eventSetCreateFn = func() (nvmlapi.EventSet, nvmlapi.Return) {
+		setIdx++
+		myIdx := setIdx
+		return &nvmlmock.EventSet{
+			FreeFunc: func() nvmlapi.Return { return nvmlapi.SUCCESS },
+			WaitFunc: func(uint32) (nvmlapi.EventData, nvmlapi.Return) {
+				waitCallsBySet[myIdx]++
+				// Both initial set (#1) and first rebuilt set (#2) fail in Wait(0).
+				// Set #3 succeeds once the slow-tier backoff deadline elapses at tick 1 + 5 = 6.
+				if myIdx <= 2 {
+					return nvmlapi.EventData{}, nvmlapi.ERROR_GPU_IS_LOST
+				}
+				if !delivered {
+					delivered = true
+					return nvmlapi.EventData{
+						Device:    dev,
+						EventType: nvmlapi.EventTypeXidCriticalError,
+						EventData: 48,
+					}, nvmlapi.SUCCESS
+				}
+				return nvmlapi.EventData{}, nvmlapi.ERROR_TIMEOUT
+			},
+		}, nvmlapi.SUCCESS
+	}
+
+	for tick := 0; tick < 8; tick++ {
+		mc.collect(
+			func() (int, nvmlapi.Return) { return 1, nvmlapi.SUCCESS },
+			func(int) (nvmlapi.Device, nvmlapi.Return) { return dev, nvmlapi.SUCCESS },
+		)
+	}
+
+	if waitCallsBySet[2] != 1 {
+		t.Fatalf("Wait calls on failed EventSet #2 during pending rebuild = %d, want 1 (no backoff livelock)",
+			waitCallsBySet[2])
+	}
+	if setIdx != 3 {
+		t.Fatalf("EventSet creations over 8 ticks = %d, want 3 (initial + 1st fail + recovered 3rd)", setIdx)
+	}
+	families := gatherDeviceFamilies(t, gmp.DeviceCollector)
+	if got, ok := metricSingleValue(t, families, gpuprom.MetricDeviceXidErrorsTotalName); !ok || got != 1 {
+		t.Fatalf("XID counter after backoff rebuild recovery = %v (ok=%v), want 1", got, ok)
+	}
+}

@@ -205,6 +205,11 @@ func (s *Store) get(gck *model.GpuContainerKey) (gc *model.GpuContainer, ok bool
 	return
 }
 
+func (s *Store) HasContainer(gck *model.GpuContainerKey) bool {
+	_, ok := s.get(gck)
+	return ok
+}
+
 func (s *Store) GetMetricLabelsAndValues(
 	gck *model.GpuContainerKey,
 	devInfo *model.DeviceInfo,

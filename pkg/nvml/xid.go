@@ -159,7 +159,7 @@ func (mc *MetricsCollector) registerDeviceForXidEvents(device nvml.Device, state
 }
 
 func (mc *MetricsCollector) drainXidEvents() {
-	if !mc.collectDeviceMetricsEnabled() || mc.xid == nil || mc.xid.eventSet == nil {
+	if !mc.collectDeviceMetricsEnabled() || mc.xid == nil || mc.xid.eventSet == nil || mc.xid.needsRebuild {
 		return
 	}
 	nodeName := ""

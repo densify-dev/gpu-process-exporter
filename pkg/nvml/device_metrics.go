@@ -1094,6 +1094,10 @@ func (s *deviceState) probeThroughputDataNvlink(
 	}
 	r0 := nvml.Return(probe[0].NvmlReturn)
 	r1 := nvml.Return(probe[1].NvmlReturn)
+	if isDeviceInvalidatingError(r0) || isDeviceInvalidatingError(r1) {
+		s.markInvalidated(mc)
+		return false, false
+	}
 	if r0 == nvml.SUCCESS && r1 == nvml.SUCCESS {
 		return true, false
 	}
@@ -1127,6 +1131,10 @@ func (s *deviceState) probePerLinkCountNvlink(
 	anyPermanent := false
 	for _, fv := range perLinkProbe {
 		fRet := nvml.Return(fv.NvmlReturn)
+		if isDeviceInvalidatingError(fRet) {
+			s.markInvalidated(mc)
+			return false, false
+		}
 		if fRet != nvml.SUCCESS {
 			allOK = false
 			if isMetricUnsupportedError(fRet) {
@@ -1167,14 +1175,22 @@ func (mc *MetricsCollector) collectFieldValues(device nvml.Device, s *deviceStat
 			return
 		}
 		if ret == nvml.SUCCESS {
-			s.processFieldBatch(batch, values)
+			if s.processFieldBatch(batch, values) {
+				s.markInvalidated(mc)
+				return
+			}
 		}
 	}
 
 	mc.applyFieldValuesAndFallbacks(device, s, values, snap)
 }
 
-func (s *deviceState) processFieldBatch(batch []nvml.FieldValue, values map[fieldKey]float64) {
+func (s *deviceState) processFieldBatch(batch []nvml.FieldValue, values map[fieldKey]float64) bool {
+	for _, fv := range batch {
+		if isDeviceInvalidatingError(nvml.Return(fv.NvmlReturn)) {
+			return true
+		}
+	}
 	kept := s.activeFields[:0]
 	for _, fv := range batch {
 		key := fieldKey{fieldID: fv.FieldId, scopeID: fv.ScopeId}
@@ -1191,6 +1207,7 @@ func (s *deviceState) processFieldBatch(batch []nvml.FieldValue, values map[fiel
 		}
 	}
 	s.activeFields = kept
+	return false
 }
 
 func isNvlinkField(fieldID uint32) bool {

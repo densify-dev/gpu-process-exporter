@@ -1137,3 +1137,222 @@ func TestCollectAccountingStatsAvailabilityAndZeroHandling(t *testing.T) {
 	collect()
 	assertAccounting("success to failure", nil, nil, nil, nil, nil, nil)
 }
+
+func TestMidPollInvalidationSkipsPreFaultContainerMemory(t *testing.T) {
+	utilRet := nvmlapi.ERROR_NOT_FOUND
+	procMem := uint64(4096)
+	device := &nvmlmock.Device{
+		GetComputeRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			return []nvmlapi.ProcessInfo{{Pid: 31, UsedGpuMemory: procMem}}, nvmlapi.SUCCESS
+		},
+		GetGraphicsRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			return nil, nvmlapi.SUCCESS
+		},
+		GetRunningProcessDetailListFunc: func() (nvmlapi.ProcessDetailList, nvmlapi.Return) {
+			return nvmlapi.ProcessDetailList{}, nvmlapi.ERROR_NOT_SUPPORTED
+		},
+		GetAccountingStatsFunc: func(uint32) (nvmlapi.AccountingStats, nvmlapi.Return) {
+			return nvmlapi.AccountingStats{}, nvmlapi.ERROR_NOT_SUPPORTED
+		},
+		GetProcessUtilizationFunc: func(uint64) ([]nvmlapi.ProcessUtilizationSample, nvmlapi.Return) {
+			return nil, utilRet
+		},
+		GetProcessesUtilizationInfoFunc: func() (nvmlapi.ProcessesUtilizationInfo, nvmlapi.Return) {
+			return nvmlapi.ProcessesUtilizationInfo{}, nvmlapi.ERROR_NOT_SUPPORTED
+		},
+	}
+
+	mc, gmp := newTestProcCollector(t, false, []int{31}, device)
+	run := func() {
+		mc.collect(
+			func() (int, nvmlapi.Return) { return 1, nvmlapi.SUCCESS },
+			func(int) (nvmlapi.Device, nvmlapi.Return) { return device, nvmlapi.SUCCESS },
+		)
+	}
+
+	// Poll 0: healthy container memory published.
+	run()
+	if got := gatherGaugeValues(t, gmp.MemoryBytes); len(got) != 1 || got[0] != 4096 {
+		t.Fatalf("healthy MemoryBytes = %v, want [4096]", got)
+	}
+
+	// Poll 1: memory scan succeeds with 8192, then GetProcessUtilization returns ERROR_RESET_REQUIRED
+	// later in the same poll -> pre-fault memory must be skipped and reconciled away!
+	procMem = 8192
+	utilRet = nvmlapi.ERROR_RESET_REQUIRED
+	run()
+	if got := gatherGaugeValues(t, gmp.MemoryBytes); len(got) != 0 {
+		t.Fatalf("MemoryBytes after mid-poll invalidation = %v, want empty", got)
+	}
+	if got := gatherGaugeValues(t, gmp.MemoryTotalBytes); len(got) != 0 {
+		t.Fatalf("MemoryTotalBytes after mid-poll invalidation = %v, want empty", got)
+	}
+}
+
+func TestDeviceCountFailureClearsContainerAccountingAndMemoryTotalWhilePreservingRequests(t *testing.T) {
+	const (
+		podUID      = "abcdef01-2345-6789-abcd-ef0123456789"
+		containerID = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	)
+	device := &nvmlmock.Device{
+		GetComputeRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			return []nvmlapi.ProcessInfo{{Pid: 31, UsedGpuMemory: 4096}}, nvmlapi.SUCCESS
+		},
+		GetGraphicsRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			return nil, nvmlapi.SUCCESS
+		},
+		GetRunningProcessDetailListFunc: func() (nvmlapi.ProcessDetailList, nvmlapi.Return) {
+			return nvmlapi.ProcessDetailList{}, nvmlapi.ERROR_NOT_SUPPORTED
+		},
+		GetAccountingStatsFunc: func(uint32) (nvmlapi.AccountingStats, nvmlapi.Return) {
+			return nvmlapi.AccountingStats{
+				GpuUtilization:    55,
+				MemoryUtilization: 30,
+				MaxMemoryUsage:    4096,
+				Time:              1000,
+				StartTime:         123456,
+				IsRunning:         1,
+			}, nvmlapi.SUCCESS
+		},
+		GetProcessUtilizationFunc: func(uint64) ([]nvmlapi.ProcessUtilizationSample, nvmlapi.Return) {
+			return nil, nvmlapi.ERROR_NOT_FOUND
+		},
+		GetProcessesUtilizationInfoFunc: func() (nvmlapi.ProcessesUtilizationInfo, nvmlapi.Return) {
+			return nvmlapi.ProcessesUtilizationInfo{}, nvmlapi.ERROR_NOT_SUPPORTED
+		},
+	}
+
+	mc, gmp := newTestProcCollector(t, false, []int{31}, device)
+	req, lim := int64(1), int64(1)
+	setUnexportedField(mc.store, "gpuContainers", map[types.UID]map[string]*model.GpuContainer{
+		podUID: {containerID: {
+			GpuContainerKey: &model.GpuContainerKey{PodUid: podUID, ContainerId: containerID},
+			NodeName:        mc.cfg.NodeName,
+			GpuRequest:      &req,
+			GpuLimit:        &lim,
+			DeviceLabels:    make(map[string]*model.DeviceModelFingerprint),
+		}},
+	})
+
+	collect := func(countRet nvmlapi.Return) {
+		mc.collect(
+			func() (int, nvmlapi.Return) {
+				if countRet != nvmlapi.SUCCESS {
+					return 0, countRet
+				}
+				return 1, nvmlapi.SUCCESS
+			},
+			func(int) (nvmlapi.Device, nvmlapi.Return) { return device, nvmlapi.SUCCESS },
+		)
+	}
+
+	// Healthy poll publishes Requests, Limits, MemoryBytes, MemoryTotalBytes, and Accounting*.
+	collect(nvmlapi.SUCCESS)
+	if got := gatherGaugeValues(t, gmp.MemoryTotalBytes); len(got) != 1 {
+		t.Fatalf("healthy MemoryTotalBytes = %v, want 1 series", got)
+	}
+	if got := gatherGaugeValues(t, gmp.AccountingGpuUtil); len(got) != 1 || got[0] != 55 {
+		t.Fatalf("healthy AccountingGpuUtil = %v, want [55]", got)
+	}
+
+	// DeviceGetCount failure clears MemoryBytes, MemoryTotalBytes, and Accounting* while preserving Requests/Limits.
+	collect(nvmlapi.ERROR_UNINITIALIZED)
+	for name, vec := range map[string]*clientprom.GaugeVec{
+		"MemoryBytes":              gmp.MemoryBytes,
+		"MemoryFootprint":          gmp.MemoryFootprint,
+		"MemoryTotalBytes":         gmp.MemoryTotalBytes,
+		"AccountingGpuUtil":        gmp.AccountingGpuUtil,
+		"AccountingMemUtil":        gmp.AccountingMemUtil,
+		"AccountingMaxMemoryBytes": gmp.AccountingMaxMemoryBytes,
+		"AccountingTimeUs":         gmp.AccountingTimeUs,
+		"AccountingStartTimeUs":    gmp.AccountingStartTimeUs,
+		"AccountingIsRunning":      gmp.AccountingIsRunning,
+	} {
+		if got := gatherGaugeValues(t, vec); len(got) != 0 {
+			t.Fatalf("%s during DeviceGetCount failure = %v, want empty", name, got)
+		}
+	}
+	if got := gatherGaugeValues(t, gmp.Requests); len(got) != 1 || got[0] != 1 {
+		t.Fatalf("Requests during DeviceGetCount failure = %v, want preserved [1]", got)
+	}
+	if got := gatherGaugeValues(t, gmp.Limits); len(got) != 1 || got[0] != 1 {
+		t.Fatalf("Limits during DeviceGetCount failure = %v, want preserved [1]", got)
+	}
+
+	// Recovery republishes MemoryTotalBytes and Accounting* cleanly.
+	collect(nvmlapi.SUCCESS)
+	if got := gatherGaugeValues(t, gmp.MemoryTotalBytes); len(got) != 1 {
+		t.Fatalf("recovered MemoryTotalBytes = %v, want 1 series", got)
+	}
+	if got := gatherGaugeValues(t, gmp.AccountingGpuUtil); len(got) != 1 || got[0] != 55 {
+		t.Fatalf("recovered AccountingGpuUtil = %v, want [55]", got)
+	}
+}
+
+func TestContainerUtilizationHidesUnavailableEngineAfterStalenessAndResumesMonotonically(t *testing.T) {
+	simTs := uint64(0)
+	smVal := uint32(50)
+	memVal := uint32(25)
+	device := &nvmlmock.Device{
+		GetComputeRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			return []nvmlapi.ProcessInfo{{Pid: 31, UsedGpuMemory: 4096}}, nvmlapi.SUCCESS
+		},
+		GetGraphicsRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			return nil, nvmlapi.SUCCESS
+		},
+		GetRunningProcessDetailListFunc: func() (nvmlapi.ProcessDetailList, nvmlapi.Return) {
+			return nvmlapi.ProcessDetailList{}, nvmlapi.ERROR_NOT_SUPPORTED
+		},
+		GetAccountingStatsFunc: func(uint32) (nvmlapi.AccountingStats, nvmlapi.Return) {
+			return nvmlapi.AccountingStats{}, nvmlapi.ERROR_NOT_SUPPORTED
+		},
+		GetProcessUtilizationFunc: func(uint64) ([]nvmlapi.ProcessUtilizationSample, nvmlapi.Return) {
+			return []nvmlapi.ProcessUtilizationSample{
+				{Pid: 31, TimeStamp: simTs, SmUtil: smVal, MemUtil: memVal},
+			}, nvmlapi.SUCCESS
+		},
+		GetProcessesUtilizationInfoFunc: func() (nvmlapi.ProcessesUtilizationInfo, nvmlapi.Return) {
+			return nvmlapi.ProcessesUtilizationInfo{}, nvmlapi.ERROR_NOT_SUPPORTED
+		},
+	}
+
+	mc, gmp := newTestProcCollector(t, false, []int{31}, device)
+	step := func(n int) {
+		for i := 0; i < n; i++ {
+			simTs += 1_000_000
+			mc.collect(
+				func() (int, nvmlapi.Return) { return 1, nvmlapi.SUCCESS },
+				func(int) (nvmlapi.Device, nvmlapi.Return) { return device, nvmlapi.SUCCESS },
+			)
+		}
+	}
+
+	// 3 valid polls -> SmUtil = 150, MemoryUtil = 75.
+	step(3)
+	if got := gatherCounterValues(t, gmp.SmUtil); len(got) != 1 || math.Abs(got[0]-150) > 1e-6 {
+		t.Fatalf("healthy SmUtil = %v, want [150]", got)
+	}
+
+	// 1 transient unavailable sentinel must NOT flap/delete SmUtil immediately.
+	smVal = math.MaxUint32
+	step(1)
+	if got := gatherCounterValues(t, gmp.SmUtil); len(got) != 1 || math.Abs(got[0]-150) > 1e-6 {
+		t.Fatalf("SmUtil after 1 transient sentinel = %v, want still [150]", got)
+	}
+
+	// Sustained unavailability past utilStalenessTicks() hides SmUtil while MemoryUtil keeps advancing!
+	step(int(mc.utilStalenessTicks()))
+	if got := gatherCounterValues(t, gmp.SmUtil); len(got) != 0 {
+		t.Fatalf("SmUtil after sustained unavailability = %v, want hidden []", got)
+	}
+	if got := gatherCounterValues(t, gmp.MemoryUtil); len(got) != 1 || got[0] <= 75 {
+		t.Fatalf("healthy sibling MemoryUtil while SmUtil hidden = %v, want > 75", got)
+	}
+
+	// Recovery with SmUtil = 40 resumes monotonically from internal accumulated total (150 + 40 = 190)!
+	smVal = 40
+	step(1)
+	if got := gatherCounterValues(t, gmp.SmUtil); len(got) != 1 || math.Abs(got[0]-190) > 1e-6 {
+		t.Fatalf("recovered SmUtil = %v, want monotonic [190] (never reset to 40)", got)
+	}
+}
