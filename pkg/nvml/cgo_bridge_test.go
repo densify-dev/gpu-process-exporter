@@ -377,10 +377,37 @@ nvmlReturn_t nvmlDeviceGetRunningProcessDetailList(
 	// 4. Verify 17..32 inline boundary (zero C-heap allocs), >32 heap spill, and SystemGetConfComputeState.
 	verifyBridgeInlineHeapAndConfCompute(t, bridge)
 
-	// 5. Unknown UUID returns NVML error cleanly.
+	// 5. Reset clears cached handles and resolved symbol pointers, and subsequent calls re-resolve cleanly.
+	verifyBridgeReset(t, bridge)
+
+	// 6. Unknown UUID returns NVML error cleanly.
 	if _, ret := bridge.GetProcessUtilization("GPU-MISSING", 0); ret != nvml.ERROR_INVALID_ARGUMENT {
 		t.Fatalf("missing UUID ret = %v, want ERROR_INVALID_ARGUMENT", ret)
 	}
+}
+
+func verifyBridgeReset(t *testing.T, bridge *cgoNvmlBridge) {
+	t.Helper()
+	bridge.Reset()
+	bridge.mu.Lock()
+	cleared := len(bridge.handlesByUUID) == 0 &&
+		!bridge.symbolsResolved &&
+		bridge.fnGetHandleByUUID == nil &&
+		bridge.fnGetProcessUtil == nil &&
+		bridge.fnGetProcessesUtilInfo == nil &&
+		bridge.fnGetRunningProcDetails == nil &&
+		bridge.fnGetConfComputeState == nil &&
+		bridge.fnGetConfComputeSettings == nil
+	bridge.mu.Unlock()
+	if !cleared {
+		t.Fatalf("bridge.Reset() did not clear cached handles and symbol pointers")
+	}
+
+	samples, ret := bridge.GetProcessUtilization("GPU-MOCK-UUID", 5_000_000)
+	if ret != nvml.SUCCESS || len(samples) != 1 || samples[0].Pid != 101 {
+		t.Fatalf("post-Reset GetProcessUtilization = (%+v, %v), want pid 101 SUCCESS", samples, ret)
+	}
+	verifyBridgeConfCompute(t, bridge)
 }
 
 func verifyBridgeInlineHeapAndConfCompute(t *testing.T, bridge *cgoNvmlBridge) {

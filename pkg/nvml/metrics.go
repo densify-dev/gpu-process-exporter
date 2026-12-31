@@ -200,13 +200,50 @@ func (mc *MetricsCollector) maxConsecutiveCountFailures() uint64 {
 	return max(minMaxConsecutiveCountFailures, consecutiveCountFailuresSlowMult*mc.slowPollTicks())
 }
 
+func (mc *MetricsCollector) teardownSessionResources() {
+	mc.cleanup()
+	if mc.bridge != nil {
+		mc.bridge.Reset()
+	}
+	for _, st := range mc.deviceStates {
+		if st == nil {
+			continue
+		}
+		st.gpm.probed = false
+		st.gpm.supported = false
+		st.invalidated = true
+		st.backoffUntilTick = 0
+		st.primed = false
+		st.slowSnapshot = deviceSlowTelemetry{}
+	}
+}
+
+func (mc *MetricsCollector) resetSessionStateAfterReinit() {
+	mc.driverVersion = ""
+	mc.cudaDriverVersion = ""
+	mc.ccStateProbed = false
+	mc.ccDisabled = false
+	mc.bridgeProcUtilUnsupported = false
+	mc.bridgeExtUtilUnsupported = false
+	mc.bridgeDetailUnsupported = false
+	clear(mc.utilizationLastSeenByGpu)
+	clear(mc.extendedUtilizationLastSeenByGpu)
+	if mc.xid != nil {
+		mc.xid.unsupported = false
+		mc.xid.needsRebuild = false
+		mc.xid.rebuildBackoffUntilTick = 0
+	}
+}
+
 func (mc *MetricsCollector) checkFatalCollectorHealth() error {
 	if mc.consecutiveCountFailures < mc.maxConsecutiveCountFailures() {
 		return nil
 	}
 	if mc.lastCountErrRet == nvml.ERROR_UNINITIALIZED && !mc.uninitRecoveryAttempted && mc.nvmlReinitFn != nil {
 		mc.uninitRecoveryAttempted = true
+		mc.teardownSessionResources()
 		if ret := mc.nvmlReinitFn(); ret == nvml.SUCCESS {
+			mc.resetSessionStateAfterReinit()
 			log.Printf(
 				"nvml: re-initialized NVML session after %d consecutive ERROR_UNINITIALIZED count failures",
 				mc.consecutiveCountFailures,

@@ -439,6 +439,7 @@ type nvmlBridge interface {
 	GetSystemConfComputeState() (nvml.ConfComputeSystemState, nvml.Return)
 	GetSystemConfComputeSettings() (nvml.SystemConfComputeSettings, nvml.Return)
 	InvalidateHandle(uuid string)
+	Reset()
 }
 
 type cgoNvmlBridge struct {
@@ -525,6 +526,22 @@ func (b *cgoNvmlBridge) InvalidateHandle(uuid string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	delete(b.handlesByUUID, uuid)
+}
+
+func (b *cgoNvmlBridge) Reset() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	clear(b.handlesByUUID)
+	b.symbolsResolved = false
+	b.fnGetHandleByUUID = nil
+	b.fnGetProcessUtil = nil
+	b.fnGetProcessesUtilInfo = nil
+	b.fnGetRunningProcDetails = nil
+	b.fnGetConfComputeState = nil
+	b.fnGetConfComputeSettings = nil
 }
 
 func (b *cgoNvmlBridge) GetProcessUtilization(

@@ -2095,3 +2095,302 @@ func TestPerFieldInvalidatingErrorInFieldBatchInvalidatesDevice(t *testing.T) {
 		t.Fatalf("recovered SM util after per-field fault = %v (ok=%v), want > 50", got, ok)
 	}
 }
+
+type trackedGpmSample struct {
+	*nvmlmock.GpmSample
+	session int
+	freed   bool
+}
+
+type nvmlRecoveryHarness struct {
+	t               *testing.T
+	sessionNum      int
+	driverVer       string
+	dev1            *nvmlmock.Device
+	dev2            *nvmlmock.Device
+	dev1Registers   int
+	dev2Registers   int
+	gpmAllocs       int
+	gpmFrees        int
+	eventSetCreates int
+	eventSetFrees   int
+	fireXidSession1 bool
+	fireXidSession2 bool
+	samplesByPtr    map[nvmlapi.GpmSample]*trackedGpmSample
+}
+
+func newNvmlRecoveryHarness(t *testing.T, gpuUUID string) *nvmlRecoveryHarness {
+	t.Helper()
+	h := &nvmlRecoveryHarness{
+		t:               t,
+		sessionNum:      1,
+		driverVer:       "570.100",
+		fireXidSession1: true,
+		samplesByPtr:    make(map[nvmlapi.GpmSample]*trackedGpmSample),
+	}
+	h.dev1 = h.makeDevice(gpuUUID, &h.dev1Registers)
+	h.dev2 = h.makeDevice(gpuUUID, &h.dev2Registers)
+	return h
+}
+
+func (h *nvmlRecoveryHarness) makeDevice(gpuUUID string, registerCounter *int) *nvmlmock.Device {
+	d := newBaseMockDevice(gpuUUID, "NVIDIA H100")
+	d.GetSamplesFunc = func(nvmlapi.SamplingType, uint64) (nvmlapi.ValueType, []nvmlapi.Sample, nvmlapi.Return) {
+		return nvmlapi.VALUE_TYPE_UNSIGNED_INT, nil, nvmlapi.ERROR_NOT_SUPPORTED
+	}
+	d.GetUtilizationRatesFunc = func() (nvmlapi.Utilization, nvmlapi.Return) {
+		return nvmlapi.Utilization{Gpu: 50, Memory: 25}, nvmlapi.SUCCESS
+	}
+	d.GpmQueryDeviceSupportFunc = func() (nvmlapi.GpmSupport, nvmlapi.Return) {
+		return nvmlapi.GpmSupport{IsSupportedDevice: 1}, nvmlapi.SUCCESS
+	}
+	d.GpmSampleGetFunc = h.checkSampleSession
+	d.RegisterEventsFunc = func(uint64, nvmlapi.EventSet) nvmlapi.Return {
+		*registerCounter++
+		return nvmlapi.SUCCESS
+	}
+	return d
+}
+
+func (h *nvmlRecoveryHarness) checkSampleSession(s nvmlapi.GpmSample) nvmlapi.Return {
+	ts, ok := h.samplesByPtr[s]
+	if !ok || ts.freed || ts.session != h.sessionNum {
+		h.t.Errorf(
+			"GpmSampleGet used stale/freed sample (ok=%v session=%d current=%d)",
+			ok,
+			ts.session,
+			h.sessionNum,
+		)
+		return nvmlapi.ERROR_INVALID_ARGUMENT
+	}
+	return nvmlapi.SUCCESS
+}
+
+func (h *nvmlRecoveryHarness) allocGpmSample() (nvmlapi.GpmSample, nvmlapi.Return) {
+	h.gpmAllocs++
+	curSession := h.sessionNum
+	var ts *trackedGpmSample
+	mockSample := &nvmlmock.GpmSample{
+		FreeFunc: func() nvmlapi.Return {
+			if ts.freed {
+				h.t.Errorf("GpmSample double-freed")
+			}
+			ts.freed = true
+			h.gpmFrees++
+			return nvmlapi.SUCCESS
+		},
+	}
+	ts = &trackedGpmSample{GpmSample: mockSample, session: curSession}
+	h.samplesByPtr[mockSample] = ts
+	return mockSample, nvmlapi.SUCCESS
+}
+
+func (h *nvmlRecoveryHarness) gpmMetricsGet(m *nvmlapi.GpmMetricsGetType) nvmlapi.Return {
+	for _, s := range []nvmlapi.GpmSample{m.Sample1, m.Sample2} {
+		if h.checkSampleSession(s) != nvmlapi.SUCCESS {
+			return nvmlapi.ERROR_INVALID_ARGUMENT
+		}
+	}
+	for i := uint32(0); i < m.NumMetrics; i++ {
+		m.Metrics[i].NvmlReturn = uint32(nvmlapi.SUCCESS)
+		m.Metrics[i].Value = 40
+	}
+	return nvmlapi.SUCCESS
+}
+
+func (h *nvmlRecoveryHarness) createEventSet() (nvmlapi.EventSet, nvmlapi.Return) {
+	h.eventSetCreates++
+	curSession := h.sessionNum
+	freed := false
+	return &nvmlmock.EventSet{
+		FreeFunc: func() nvmlapi.Return {
+			if freed {
+				h.t.Errorf("EventSet double-freed")
+			}
+			freed = true
+			h.eventSetFrees++
+			return nvmlapi.SUCCESS
+		},
+		WaitFunc: func(uint32) (nvmlapi.EventData, nvmlapi.Return) {
+			if freed || curSession != h.sessionNum {
+				h.t.Errorf("EventSet.Wait called on stale/freed EventSet from session %d", curSession)
+				return nvmlapi.EventData{}, nvmlapi.ERROR_INVALID_ARGUMENT
+			}
+			if curSession == 1 && h.fireXidSession1 {
+				h.fireXidSession1 = false
+				return nvmlapi.EventData{
+					Device:    h.dev1,
+					EventType: nvmlapi.EventTypeXidCriticalError,
+					EventData: 79,
+				}, nvmlapi.SUCCESS
+			}
+			if curSession == 2 && h.fireXidSession2 {
+				h.fireXidSession2 = false
+				return nvmlapi.EventData{
+					Device:    h.dev2,
+					EventType: nvmlapi.EventTypeXidCriticalError,
+					EventData: 79,
+				}, nvmlapi.SUCCESS
+			}
+			return nvmlapi.EventData{}, nvmlapi.ERROR_TIMEOUT
+		},
+	}, nvmlapi.SUCCESS
+}
+
+func (h *nvmlRecoveryHarness) assertTeardownBeforeReinit(mc *MetricsCollector, bridge *fakeNvmlBridge) {
+	h.t.Helper()
+	if h.gpmFrees != 2 || h.eventSetFrees != 1 || bridge.resetCalls != 1 {
+		h.t.Errorf(
+			"before reinit: gpmFrees=%d eventSetFrees=%d bridgeReset=%d, want 2/1/1",
+			h.gpmFrees,
+			h.eventSetFrees,
+			bridge.resetCalls,
+		)
+	}
+	if len(mc.xid.registered) != 0 || len(mc.xid.handleToUUID) != 0 {
+		h.t.Errorf(
+			"before reinit: xid registered=%d handleToUUID=%d, want 0/0",
+			len(mc.xid.registered),
+			len(mc.xid.handleToUUID),
+		)
+	}
+}
+
+func assertDeviceInfoDriverVersion(t *testing.T, families map[string]*dto.MetricFamily, want string) {
+	t.Helper()
+	infoFam := families[gpuprom.MetricDeviceInfoName]
+	if infoFam == nil || len(infoFam.GetMetric()) != 1 {
+		t.Fatalf("expected 1 device_info metric after recovery, got %v", infoFam)
+	}
+	var gotDriver string
+	for _, lp := range infoFam.GetMetric()[0].GetLabel() {
+		if lp.GetName() == gpuprom.LabelDriverVersion {
+			gotDriver = lp.GetValue()
+		}
+	}
+	if gotDriver != want {
+		t.Fatalf("recovered device_info driver_version = %q, want %q", gotDriver, want)
+	}
+}
+
+func TestNvmlRecoveryTearsDownAndRebuildsSessionResourcesPreservingTotals(t *testing.T) {
+	cfg := &config.Config{
+		NodeName:                  testNodeNameNVML,
+		HostProcMountPoint:        t.TempDir(),
+		DriverPollInterval:        time.Second,
+		DeviceMetricsPollInterval: 5 * time.Second,
+		ScrapeInterval:            20 * time.Second,
+		CollectDeviceMetrics:      true,
+		CollectGpmMetrics:         true,
+	}
+
+	const gpuUUID = "GPU-REINIT-0"
+	h := newNvmlRecoveryHarness(t, gpuUUID)
+
+	mc, gmp := newDeviceTestCollector(cfg)
+	now := time.Unix(1700000000, 0).UTC()
+	mc.nowFn = func() time.Time { return now }
+	mc.systemDriverVersionFn = func() (string, nvmlapi.Return) { return h.driverVer, nvmlapi.SUCCESS }
+	mc.systemCudaDriverVersionFn = func() (int, nvmlapi.Return) { return 12080, nvmlapi.SUCCESS }
+
+	bridge := &fakeNvmlBridge{}
+	mc.bridge = bridge
+	mc.gpmSampleAllocFn = h.allocGpmSample
+	mc.gpmMetricsGetFn = h.gpmMetricsGet
+	mc.eventSetCreateFn = h.createEventSet
+
+	// Session 1: build up SM=300, GPM gr_engine=200, XID 79=1, and session caches.
+	for i := 0; i < 6; i++ {
+		now = now.Add(time.Second)
+		mc.collect(
+			func() (int, nvmlapi.Return) { return 1, nvmlapi.SUCCESS },
+			func(int) (nvmlapi.Device, nvmlapi.Return) { return h.dev1, nvmlapi.SUCCESS },
+		)
+	}
+	mc.ccStateProbed = true
+	mc.ccDisabled = true
+	mc.bridgeProcUtilUnsupported = true
+	mc.utilizationLastSeenByGpu[gpuUUID] = 123456
+
+	families := gatherDeviceFamilies(t, gmp.DeviceCollector)
+	if got, ok := metricSingleValue(t, families, gpuprom.MetricDeviceSmUtilName); !ok || got != 300 {
+		t.Fatalf("session 1 SM util = %v (ok=%v), want 300", got, ok)
+	}
+	if got, ok := metricSingleValue(t, families, gpuprom.MetricDeviceGrEngineActiveName); !ok || got != 200 {
+		t.Fatalf("session 1 GPM gr_engine = %v (ok=%v), want 200", got, ok)
+	}
+	if got, ok := metricSingleValue(t, families, gpuprom.MetricDeviceXidErrorsTotalName); !ok || got != 1 {
+		t.Fatalf("session 1 XID 79 = %v (ok=%v), want 1", got, ok)
+	}
+
+	// Trigger NVML recovery after maxConsecutiveCountFailures ERROR_UNINITIALIZED polls.
+	// Verify old GPM samples, EventSet, and bridge handles/symbols are torn down BEFORE reinit runs.
+	reinitRan := false
+	mc.nvmlReinitFn = func() nvmlapi.Return {
+		reinitRan = true
+		h.assertTeardownBeforeReinit(mc, bridge)
+		h.sessionNum = 2
+		h.driverVer = "580.200"
+		h.fireXidSession2 = true
+		return nvmlapi.SUCCESS
+	}
+
+	threshold := int(mc.maxConsecutiveCountFailures())
+	for i := 0; i < threshold; i++ {
+		now = now.Add(time.Second)
+		mc.collect(
+			func() (int, nvmlapi.Return) { return 0, nvmlapi.ERROR_UNINITIALIZED },
+			func(int) (nvmlapi.Device, nvmlapi.Return) { return nil, nvmlapi.ERROR_UNINITIALIZED },
+		)
+		if err := mc.checkFatalCollectorHealth(); err != nil {
+			t.Fatalf("unexpected fatal error on count failure %d: %v", i+1, err)
+		}
+	}
+	if !reinitRan {
+		t.Fatal("expected nvmlReinitFn to run after consecutive ERROR_UNINITIALIZED count failures")
+	}
+	cachesCleared := mc.driverVersion == "" &&
+		!mc.ccStateProbed &&
+		!mc.bridgeProcUtilUnsupported &&
+		len(mc.utilizationLastSeenByGpu) == 0
+	if !cachesCleared {
+		t.Fatalf(
+			"session caches not cleared after reinit: driver=%q ccProbed=%v bridgeUnsupported=%v utilLastSeen=%d",
+			mc.driverVersion,
+			mc.ccStateProbed,
+			mc.bridgeProcUtilUnsupported,
+			len(mc.utilizationLastSeenByGpu),
+		)
+	}
+
+	// Session 2: fresh handle, fresh GPM samples, fresh EventSet, new driver version, preserved monotonic totals.
+	for i := 0; i < 6; i++ {
+		now = now.Add(time.Second)
+		mc.collect(
+			func() (int, nvmlapi.Return) { return 1, nvmlapi.SUCCESS },
+			func(int) (nvmlapi.Device, nvmlapi.Return) { return h.dev2, nvmlapi.SUCCESS },
+		)
+	}
+
+	if h.gpmAllocs != 4 || h.eventSetCreates != 2 || h.dev1Registers != 1 || h.dev2Registers != 1 {
+		t.Fatalf(
+			"rebuild counts: gpmAllocs=%d eventSetCreates=%d dev1Reg=%d dev2Reg=%d, want 4/2/1/1",
+			h.gpmAllocs,
+			h.eventSetCreates,
+			h.dev1Registers,
+			h.dev2Registers,
+		)
+	}
+
+	families = gatherDeviceFamilies(t, gmp.DeviceCollector)
+	if got, ok := metricSingleValue(t, families, gpuprom.MetricDeviceSmUtilName); !ok || got <= 300 {
+		t.Fatalf("session 2 SM util = %v (ok=%v), want > 300", got, ok)
+	}
+	if got, ok := metricSingleValue(t, families, gpuprom.MetricDeviceGrEngineActiveName); !ok || got <= 200 {
+		t.Fatalf("session 2 GPM gr_engine = %v (ok=%v), want > 200", got, ok)
+	}
+	if got, ok := metricSingleValue(t, families, gpuprom.MetricDeviceXidErrorsTotalName); !ok || got != 2 {
+		t.Fatalf("session 2 XID 79 = %v (ok=%v), want 2 (monotonic across recovery)", got, ok)
+	}
+	assertDeviceInfoDriverVersion(t, families, "580.200")
+}

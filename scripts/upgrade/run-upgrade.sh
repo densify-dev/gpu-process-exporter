@@ -110,6 +110,9 @@ echo "Step 6: Dependabot PR Coverage & Diff Summary"
 echo "============================================================"
 COV_RC=0
 python3 "${SCRIPT_DIR}/check-dependabot-prs.py" --verify || COV_RC=$?
+if [[ "${COV_RC}" -ne 0 && "${COV_RC}" -ne 2 ]]; then
+    exit "${COV_RC}"
+fi
 
 echo ""
 echo "==> git status -s"
@@ -122,7 +125,7 @@ if [[ "${ACTIONS_RC}" -eq 3 ]]; then
     echo ""
     echo "NOTE: One or more major-version Action/tool bumps were skipped. Review release notes and re-run with --allow-major if desired."
 fi
-if [[ "${COV_RC}" -ne 0 ]]; then
+if [[ "${COV_RC}" -eq 2 ]]; then
     echo ""
     echo "NOTE: One or more open Dependabot PRs were not covered automatically (see above)."
 fi

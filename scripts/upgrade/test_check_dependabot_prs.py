@@ -6,6 +6,11 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import shutil
+import stat
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -86,6 +91,67 @@ class CheckDependabotPrsTests(unittest.TestCase):
         cmd = run_mock.call_args.args[0]
         self.assertIn("--paginate", cmd)
         self.assertIn("--slurp", cmd)
+
+
+class RunUpgradeCoverageExitTests(unittest.TestCase):
+    def _run_orchestrator_with_verify_rc(self, verify_rc: int) -> subprocess.CompletedProcess[str]:
+        run_upgrade_src = Path(__file__).with_name("run-upgrade.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            scripts_dir = tmp_path / "scripts"
+            bin_dir = tmp_path / "bin"
+            scripts_dir.mkdir()
+            bin_dir.mkdir()
+
+            def write_exec(path: Path, content: str) -> None:
+                path.write_text(content)
+                path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+            # Copy the real run-upgrade.sh under test into the isolated script directory.
+            run_upgrade_dst = scripts_dir / "run-upgrade.sh"
+            shutil.copy2(run_upgrade_src, run_upgrade_dst)
+
+            # Minimal git repo + stub docker CLI and sibling scripts.
+            subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+            write_exec(bin_dir / "docker", "#!/usr/bin/env bash\nexit 0\n")
+            write_exec(scripts_dir / "upgrade-go.sh", "#!/usr/bin/env bash\nexit 0\n")
+            write_exec(scripts_dir / "upgrade-go-deps.sh", "#!/usr/bin/env bash\nexit 0\n")
+            write_exec(scripts_dir / "verify.sh", "#!/usr/bin/env bash\nexit 0\n")
+            write_exec(scripts_dir / "upgrade-actions-and-tools.py", "import sys; sys.exit(0)\n")
+            write_exec(
+                scripts_dir / "check-dependabot-prs.py",
+                (
+                    "import sys\n"
+                    f"if '--verify' in sys.argv: sys.exit({verify_rc})\n"
+                    "sys.exit(0)\n"
+                ),
+            )
+
+            env = os.environ.copy()
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+            return subprocess.run(
+                ["bash", str(run_upgrade_dst)],
+                cwd=tmp_path,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+    def test_operational_failure_rc1_propagates(self):
+        res = self._run_orchestrator_with_verify_rc(1)
+        self.assertEqual(res.returncode, 1, msg=res.stdout + res.stderr)
+        self.assertNotIn("not covered automatically", res.stdout)
+
+    def test_uncovered_prs_rc2_prints_note_and_exits_zero(self):
+        res = self._run_orchestrator_with_verify_rc(2)
+        self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+        self.assertIn("not covered automatically", res.stdout)
+
+    def test_covered_rc0_exits_zero_without_note(self):
+        res = self._run_orchestrator_with_verify_rc(0)
+        self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+        self.assertNotIn("not covered automatically", res.stdout)
 
 
 if __name__ == "__main__":

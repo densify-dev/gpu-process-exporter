@@ -27,6 +27,8 @@ type fakeNvmlBridge struct {
 	getDetailFn              func(uuid string, mode uint32) ([]nvmlapi.ProcessDetail_v1, nvmlapi.Return)
 	getConfComputeStateFn    func() (nvmlapi.ConfComputeSystemState, nvmlapi.Return)
 	getConfComputeSettingsFn func() (nvmlapi.SystemConfComputeSettings, nvmlapi.Return)
+	resetCalls               int
+	onReset                  func()
 }
 
 func (f *fakeNvmlBridge) GetProcessUtilization(
@@ -74,6 +76,13 @@ func (f *fakeNvmlBridge) GetSystemConfComputeSettings() (nvmlapi.SystemConfCompu
 }
 
 func (f *fakeNvmlBridge) InvalidateHandle(string) {}
+
+func (f *fakeNvmlBridge) Reset() {
+	f.resetCalls++
+	if f.onReset != nil {
+		f.onReset()
+	}
+}
 
 func gatherCounterSeriesByContainer(t *testing.T, vec *clientprom.CounterVec) map[string]float64 {
 	t.Helper()
