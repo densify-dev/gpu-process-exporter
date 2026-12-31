@@ -67,7 +67,7 @@ type GpuMetricsProvider struct {
 	Limits                   *prometheus.GaugeVec
 	MemoryBytes              *prometheus.GaugeVec
 	MemoryTotalBytes         *prometheus.GaugeVec
-	DeviceMemoryTotalBytes   *prometheus.GaugeVec
+	DeviceCollector          *DeviceCollector
 	MemoryFootprint          *prometheus.GaugeVec
 	SmUtil                   *prometheus.CounterVec
 	MemoryUtil               *prometheus.CounterVec
@@ -105,16 +105,14 @@ func NewGpuMetricsProvider() *GpuMetricsProvider {
 	perDeviceLabels := slices.Clone(containerLabels)
 	perDeviceLabels = append(perDeviceLabels, LabelGpuUuid, LabelGpuModel)
 	protectedMemoryBytes := newGaugeVec(MetricProtectedMemoryBytesName, MetricHelpBytes, perDeviceLabels)
+	deviceCollector := NewDeviceCollector()
+	prometheus.MustRegister(deviceCollector)
 	return &GpuMetricsProvider{
-		Requests:         newGaugeVec(MetricRequestsName, MetricHelpNumberGpus, containerLabels),
-		Limits:           newGaugeVec(MetricLimitsName, MetricHelpNumberGpus, containerLabels),
-		MemoryBytes:      newGaugeVec(MetricMemoryBytesName, MetricHelpBytes, perDeviceLabels),
-		MemoryTotalBytes: newGaugeVec(MetricMemoryTotalBytesName, MetricHelpBytes, perDeviceLabels),
-		DeviceMemoryTotalBytes: newGaugeVec(
-			MetricDeviceMemoryTotalBytesName,
-			"Total physical GPU memory in bytes",
-			[]string{LabelNode, LabelGpuUuid, LabelGpuModel},
-		),
+		Requests:                 newGaugeVec(MetricRequestsName, MetricHelpNumberGpus, containerLabels),
+		Limits:                   newGaugeVec(MetricLimitsName, MetricHelpNumberGpus, containerLabels),
+		MemoryBytes:              newGaugeVec(MetricMemoryBytesName, MetricHelpBytes, perDeviceLabels),
+		MemoryTotalBytes:         newGaugeVec(MetricMemoryTotalBytesName, MetricHelpBytes, perDeviceLabels),
+		DeviceCollector:          deviceCollector,
 		MemoryFootprint:          newGaugeVec(MetricMemoryFootprintName, MetricHelpPercent, perDeviceLabels),
 		SmUtil:                   newCounterVec(MetricSmUtilName, MetricHelpUtilizationCumulative, perDeviceLabels),
 		MemoryUtil:               newCounterVec(MetricMemoryUtilName, MetricHelpUtilizationCumulative, perDeviceLabels),
@@ -140,9 +138,19 @@ func NewGpuMetricsProvider() *GpuMetricsProvider {
 	}
 }
 
+func newMetricsHandler(reg prometheus.Registerer, gatherer prometheus.Gatherer) http.Handler {
+	handler := promhttp.HandlerFor(gatherer, promhttp.HandlerOpts{
+		EnableOpenMetrics: true,
+	})
+	if reg != nil {
+		return promhttp.InstrumentMetricHandler(reg, handler)
+	}
+	return handler
+}
+
 func (gmp *GpuMetricsProvider) ListenAndServe(ctx context.Context, cfg *config.Config) error {
 	mux := http.NewServeMux()
-	mux.Handle(cfg.ExporterEndpoint, promhttp.Handler())
+	mux.Handle(cfg.ExporterEndpoint, newMetricsHandler(prometheus.DefaultRegisterer, prometheus.DefaultGatherer))
 	server := &http.Server{
 		Addr:              ":" + strconv.FormatUint(cfg.ExporterPort, 10),
 		Handler:           mux,
@@ -213,7 +221,7 @@ func (gmp *GpuMetricsProvider) SetMemoryValues(
 	perDeviceLabels []string,
 	fingerprint uint64,
 	memoryBytes, protectedMemoryBytes, memoryFootprint float64,
-	memoryKnown, protectedMemoryKnown bool,
+	memoryKnown, footprintKnown, protectedMemoryKnown bool,
 ) {
 	if gmp == nil {
 		return
@@ -225,7 +233,11 @@ func (gmp *GpuMetricsProvider) SetMemoryValues(
 	}
 	if memoryKnown {
 		SetValue(gmp.MemoryBytes, perDeviceLabels, memoryBytes)
-		SetValue(gmp.MemoryFootprint, perDeviceLabels, memoryFootprint)
+		if footprintKnown {
+			SetValue(gmp.MemoryFootprint, perDeviceLabels, memoryFootprint)
+		} else {
+			gmp.MemoryFootprint.DeleteLabelValues(perDeviceLabels...)
+		}
 	} else {
 		gmp.deleteMemoryUsage(perDeviceLabels)
 	}
@@ -256,6 +268,34 @@ func (gmp *GpuMetricsProvider) DeleteProtectedMemoryUsage(labels []string, finge
 	if !gmp.zeroedPerDevice[fingerprint] {
 		gmp.deleteProtectedMemoryUsage(labels)
 	}
+}
+
+func (gmp *GpuMetricsProvider) DeleteMemoryTotal(labels []string, fingerprint uint64) {
+	if gmp == nil {
+		return
+	}
+	gmp.zeroedMu.Lock()
+	defer gmp.zeroedMu.Unlock()
+	if !gmp.zeroedPerDevice[fingerprint] {
+		gmp.MemoryTotalBytes.DeleteLabelValues(labels...)
+	}
+}
+
+func (gmp *GpuMetricsProvider) DeleteCounterSeries(
+	cvec *prometheus.CounterVec,
+	labels []string,
+	fingerprint uint64,
+) bool {
+	if gmp == nil || cvec == nil {
+		return false
+	}
+	gmp.zeroedMu.Lock()
+	defer gmp.zeroedMu.Unlock()
+	if gmp.zeroedPerDevice[fingerprint] {
+		return false
+	}
+	cvec.DeleteLabelValues(labels...)
+	return true
 }
 
 func (gmp *GpuMetricsProvider) DeleteAccountingValues(labels []string) {

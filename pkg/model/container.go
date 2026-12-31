@@ -4,6 +4,7 @@
 package model
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -12,6 +13,10 @@ import (
 	"github.com/densify-dev/gpu-process-exporter/pkg/value"
 	"k8s.io/apimachinery/pkg/types"
 )
+
+var ErrUnknownDeviceMemory = errors.New("device total memory is zero")
+
+const containerLabelCount = 6
 
 type GpuAllocationType int
 
@@ -55,6 +60,17 @@ type DeviceModelFingerprint struct {
 	PerDeviceLabels []string
 }
 
+func (dmf *DeviceModelFingerprint) IsSet() bool {
+	return dmf != nil && dmf.isSet && len(dmf.PerDeviceLabels) >= containerLabelCount
+}
+
+func (dmf *DeviceModelFingerprint) ContainerLabels() []string {
+	if !dmf.IsSet() {
+		return nil
+	}
+	return dmf.PerDeviceLabels[:containerLabelCount:containerLabelCount]
+}
+
 func (dmf *DeviceModelFingerprint) ConditionallySet(uuid, modelName string, containerLabels []string) {
 	if dmf == nil {
 		return
@@ -77,40 +93,60 @@ type LabelFingerprint struct {
 
 type GpuContainer struct {
 	*GpuContainerKey
-	NodeName              string
-	Namespace             string
-	PodName               string
-	ContainerName         string
-	GpuAllocationType     GpuAllocationType
-	GpuUuid               string
-	GpuRequest            *int64
-	GpuLimit              *int64
-	GpuFraction           *float64
-	GpuFractionLimit      *float64
-	GpuMemory             *uint64
-	GpuMemoryRequestBytes *uint64
-	GpuMemoryLimitBytes   *uint64
-	GPUNumDevices         *uint64
-	FinishedAt            time.Time
-	calculatedValuesMu    sync.Mutex
-	calculatedValues      *CalculatedValues
-	DeviceLabels          map[string]*DeviceModelFingerprint
+	NodeName                string
+	Namespace               string
+	PodName                 string
+	ContainerName           string
+	GpuAllocationType       GpuAllocationType
+	GpuUuid                 string
+	GpuRequest              *int64
+	GpuLimit                *int64
+	GpuFraction             *float64
+	GpuFractionLimit        *float64
+	GpuMemory               *uint64
+	GpuMemoryRequestBytes   *uint64
+	GpuMemoryLimitBytes     *uint64
+	GPUNumDevices           *uint64
+	FinishedAt              time.Time
+	CleanupFrom             time.Time
+	calculatedValuesMu      sync.Mutex
+	calculatedValuesByGpu   map[string]*CalculatedValues
+	calculatedCapacityByGpu map[string]uint64
+	calcErrLogged           bool
+	DeviceLabels            map[string]*DeviceModelFingerprint
 }
 
 func (gc *GpuContainer) GetCalculatedValues(devInfo *DeviceInfo) *CalculatedValues {
 	if gc == nil {
 		return nil
 	}
+	var gpuKey string
+	var devTotal uint64
+	if devInfo != nil {
+		gpuKey = devInfo.Uuid
+		devTotal = devInfo.TotalMemory
+	}
 	gc.calculatedValuesMu.Lock()
 	defer gc.calculatedValuesMu.Unlock()
-	if gc.calculatedValues == nil {
+	cached, hasCached := gc.calculatedValuesByGpu[gpuKey]
+	prevTotal, hasCap := gc.calculatedCapacityByGpu[gpuKey]
+	if !hasCap || prevTotal != devTotal || (!hasCached && devInfo != nil && (gc.GpuRequest != nil || gc.GpuLimit != nil)) {
+		if gc.calculatedValuesByGpu != nil {
+			delete(gc.calculatedValuesByGpu, gpuKey)
+		}
+		if gc.calculatedCapacityByGpu == nil {
+			gc.calculatedCapacityByGpu = make(map[string]uint64, 2)
+		}
+		gc.calculatedCapacityByGpu[gpuKey] = devTotal
 		gcc := &gpuContainerCalculator{
 			gc:      gc,
 			devInfo: devInfo,
+			gpuKey:  gpuKey,
 		}
 		gcc.calculate()
+		cached = gc.calculatedValuesByGpu[gpuKey]
 	}
-	return gc.calculatedValues
+	return cached
 }
 
 func (gc *GpuContainer) ResetCalculatedValues() {
@@ -119,7 +155,9 @@ func (gc *GpuContainer) ResetCalculatedValues() {
 	}
 	gc.calculatedValuesMu.Lock()
 	defer gc.calculatedValuesMu.Unlock()
-	gc.calculatedValues = nil
+	gc.calculatedValuesByGpu = nil
+	gc.calculatedCapacityByGpu = nil
+	gc.calcErrLogged = false
 }
 
 func (gc *GpuContainer) ResetDeviceLabelCache() {
@@ -137,7 +175,18 @@ func (gc *GpuContainer) ResetDeviceLabelCache() {
 }
 
 func (gc *GpuContainer) GetContainerLabels() []string {
-	return []string{gc.NodeName, gc.Namespace, gc.PodName, gc.ContainerName, gc.ContainerId, gc.GpuAllocationType.String()}
+	var containerID string
+	if gc.GpuContainerKey != nil {
+		containerID = gc.ContainerId
+	}
+	return []string{
+		gc.NodeName,
+		gc.Namespace,
+		gc.PodName,
+		gc.ContainerName,
+		containerID,
+		gc.GpuAllocationType.String(),
+	}
 }
 
 func (gc *GpuContainer) GetPerDeviceLabels(deviceKey string) (labels []string) {
@@ -177,43 +226,65 @@ func (gc *GpuContainer) GetAllPerDeviceLabelFingerprints() (all []LabelFingerpri
 type gpuContainerCalculator struct {
 	gc      *GpuContainer
 	devInfo *DeviceInfo
+	gpuKey  string
 }
 
 func (gcc *gpuContainerCalculator) calculate() {
 	if requests, limits, totalMemory, err := gcc.gc.calculate(gcc.devInfo); err == nil {
-		gcc.gc.calculatedValues = &CalculatedValues{
+		if gcc.gc.calculatedValuesByGpu == nil {
+			gcc.gc.calculatedValuesByGpu = make(map[string]*CalculatedValues, 2)
+		}
+		gcc.gc.calculatedValuesByGpu[gcc.gpuKey] = &CalculatedValues{
 			Requests:    requests,
 			Limits:      limits,
 			TotalMemory: totalMemory,
 		}
-	} else {
+	} else if !errors.Is(err, ErrUnknownDeviceMemory) && !gcc.gc.calcErrLogged {
+		gcc.gc.calcErrLogged = true
 		log.Printf("Error calculating GPU resources for container %s: %v", gcc.gc.String(), err)
 	}
-
 }
+
 func (gc *GpuContainer) calculate(devInfo *DeviceInfo) (requests, limits, totalMemory float64, err error) {
 	if gc == nil || devInfo == nil {
-		err = fmt.Errorf("gpu container or device info is nil")
-		return
-	}
-	if devInfo.TotalMemory == 0 {
-		err = fmt.Errorf("device total memory is zero")
-		return
+		return 0, 0, 0, fmt.Errorf("gpu container or device info is nil")
 	}
 	totalMemory = float64(devInfo.TotalMemory)
-	if gc.GpuRequest != nil && gc.GpuLimit != nil {
-		requests = float64(*gc.GpuRequest)
-		limits = float64(*gc.GpuLimit)
-		return
+	if gc.GpuRequest != nil || gc.GpuLimit != nil {
+		requests, limits = gc.k8sResourceRequestsLimits()
+		return requests, limits, totalMemory, nil
 	}
-	if gc.GpuFraction != nil {
+	if devInfo.TotalMemory == 0 {
+		return 0, 0, 0, ErrUnknownDeviceMemory
+	}
+	return gc.calculateKaiResources(devInfo.TotalMemory)
+}
+
+func (gc *GpuContainer) k8sResourceRequestsLimits() (requests, limits float64) {
+	if gc.GpuRequest != nil {
+		requests = float64(*gc.GpuRequest)
+	} else if gc.GpuLimit != nil {
+		requests = float64(*gc.GpuLimit)
+	}
+	if gc.GpuLimit != nil {
+		limits = float64(*gc.GpuLimit)
+	} else {
+		limits = requests
+	}
+	return requests, limits
+}
+
+func (gc *GpuContainer) calculateKaiResources(deviceTotal uint64) (requests, limits, totalMemory float64, err error) {
+	totalMemory = float64(deviceTotal)
+	switch {
+	case gc.GpuFraction != nil:
 		requests = *gc.GpuFraction
 		limits = requests
 		if limit := gc.GpuFractionLimit; limit != nil && *limit > 0 && *limit >= requests && *limit < 1 {
 			limits = *limit
 		}
 		totalMemory *= limits
-	} else if gc.GpuMemoryRequestBytes != nil {
+	case gc.GpuMemoryRequestBytes != nil:
 		requestBytes := *gc.GpuMemoryRequestBytes
 		limitBytes := requestBytes
 		if limit := gc.GpuMemoryLimitBytes; limit != nil && *limit >= requestBytes {
@@ -224,22 +295,25 @@ func (gc *GpuContainer) calculate(devInfo *DeviceInfo) (requests, limits, totalM
 		limitMemory := roundUpMemoryLimitBytes(limitBytes)
 		limits = limitMemory / totalMemory
 		totalMemory = limitMemory
-	} else if gc.GpuMemory != nil {
+	case gc.GpuMemory != nil:
 		totalMemory = float64(*gc.GpuMemory) * MiB
-		requests = totalMemory / float64(devInfo.TotalMemory)
+		requests = totalMemory / float64(deviceTotal)
 		if limit := gc.GpuMemoryLimitBytes; limit != nil && *limit >= MiB && float64(*limit) >= totalMemory {
 			totalMemory = roundUpMemoryLimitBytes(*limit)
 		}
-		limits = totalMemory / float64(devInfo.TotalMemory)
-	} else {
-		err = fmt.Errorf("no KAI annotations to determine fractional GPU request/limit")
-		return
+		limits = totalMemory / float64(deviceTotal)
+	case gc.GPUNumDevices != nil:
+		// KAI whole-device pod with gpu-fraction-num-devices only (1.0 GPU per requested device).
+		num := float64(*gc.GPUNumDevices)
+		return num, num, totalMemory, nil
+	default:
+		return 0, 0, 0, fmt.Errorf("no KAI annotations to determine fractional GPU request/limit")
 	}
 	if gc.GPUNumDevices != nil {
 		requests *= float64(*gc.GPUNumDevices)
 		limits *= float64(*gc.GPUNumDevices)
 	}
-	return
+	return requests, limits, totalMemory, nil
 }
 
 func roundUpMemoryLimitBytes(bytes uint64) float64 {
@@ -258,13 +332,23 @@ type GpuContainerMetrics struct {
 	ProtectedMemorySampled    bool
 	ProtectedMemoryIncomplete bool
 	SmUtil                    float64
+	SmUtilKnown               bool
+	SmUtilInvalid             bool
 	EncUtil                   float64
+	EncUtilKnown              bool
+	EncUtilInvalid            bool
 	DecUtil                   float64
+	DecUtilKnown              bool
+	DecUtilInvalid            bool
 	MemUtil                   float64
-	UtilSampled               bool
+	MemUtilKnown              bool
+	MemUtilInvalid            bool
 	OfaUtil                   float64
+	OfaUtilKnown              bool
+	OfaUtilInvalid            bool
 	JpgUtil                   float64
-	ExtUtilSampled            bool
+	JpgUtilKnown              bool
+	JpgUtilInvalid            bool
 	AccountingSampled         bool
 	AccountingGpuUtil         uint32
 	AccountingMemUtil         uint32

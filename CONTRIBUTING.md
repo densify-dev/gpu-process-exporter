@@ -28,6 +28,10 @@ make lint
 - Add or update tests when behavior changes.
 - Do not include secrets, generated scan reports, private issue links, or private migration notes.
 
+## Dependency and toolchain upgrades
+
+To upgrade Go, Go dependencies, pinned CI/build tools, and GitHub Actions holistically while verifying Dependabot PR coverage, see [scripts/upgrade/upgrade.md](scripts/upgrade/upgrade.md).
+
 ## License and contributions
 
 This project uses Apache License 2.0. Unless you state otherwise, contributions submitted to this repository are licensed under Apache License 2.0.

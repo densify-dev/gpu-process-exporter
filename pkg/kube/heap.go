@@ -90,6 +90,9 @@ func (cs *CleanupScheduler) purge() {
 		return
 	}
 
+	cs.parent.LockPurge()
+	defer cs.parent.UnlockPurge()
+
 	now := time.Now()
 	expired := make([]*model.GpuContainerKey, 0, 16)
 	expiredContainerLabels := make([][]string, 0, 16)
@@ -125,8 +128,12 @@ func (cs *CleanupScheduler) purge() {
 		}
 	}()
 
-	cs.parent.mapper.RemoveContainerKeys(expired...)
-	cs.parent.gmp.DeleteValues(expiredContainerLabels, expiredPerDeviceLabels)
+	if len(expired) > 0 && cs.parent.mapper != nil {
+		cs.parent.mapper.RemoveContainerKeys(expired...)
+	}
+	if (len(expiredContainerLabels) > 0 || len(expiredPerDeviceLabels) > 0) && cs.parent.gmp != nil {
+		cs.parent.gmp.DeleteValues(expiredContainerLabels, expiredPerDeviceLabels)
+	}
 }
 
 func (cs *CleanupScheduler) enqueue(container *model.GpuContainer) {
@@ -139,10 +146,15 @@ func (cs *CleanupScheduler) enqueue(container *model.GpuContainer) {
 		return
 	}
 
+	base := container.FinishedAt
+	if container.CleanupFrom.After(base) {
+		base = container.CleanupFrom
+	}
+
 	item := &cleanupItem{
 		key:       key,
 		container: container,
-		expiresAt: container.FinishedAt.Add(cs.ttl),
+		expiresAt: base.Add(cs.ttl),
 	}
 	heap.Push(&cs.gpuContainers, item)
 	cs.queued[key] = item

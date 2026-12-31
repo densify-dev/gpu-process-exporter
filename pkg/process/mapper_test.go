@@ -777,3 +777,163 @@ func writeCgroupFile(t *testing.T, root string, pid model.Pid, content string) {
 		t.Fatalf("WriteFile(cgroup) error = %v", err)
 	}
 }
+
+func TestGetProcessIdentity(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	mapper := NewMapper(&config.Config{HostProcMountPoint: root})
+
+	writeCmdline := func(pid model.Pid, data []byte) {
+		t.Helper()
+		pidDir := filepath.Join(root, strconv.FormatUint(uint64(pid), 10))
+		if err := os.MkdirAll(pidDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if data != nil {
+			if err := os.WriteFile(filepath.Join(pidDir, "cmdline"), data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	writeCmdline(201, []byte("/usr/bin/nvidia-cuda-mps-server\x00--flag\x00"))
+	writeCmdline(202, []byte("nvidia-cuda-mps-server\x00"))
+	writeCmdline(203, []byte("/usr/bin/nvidia-cuda-mps-control\x00-d\x00"))
+	writeCmdline(204, []byte("/usr/bin/python3\x00train.py\x00"))
+	writeCmdline(205, []byte{})
+	writeCmdline(206, nil) // missing cmdline file
+
+	if got := mapper.GetProcessIdentity(201); got != ProcessIdentityMpsServer {
+		t.Fatalf("pid 201 identity = %v, want ProcessIdentityMpsServer", got)
+	}
+	if got := mapper.GetProcessIdentity(202); got != ProcessIdentityMpsServer {
+		t.Fatalf("pid 202 identity = %v, want ProcessIdentityMpsServer", got)
+	}
+	if got := mapper.GetProcessIdentity(203); got != ProcessIdentityRegular {
+		t.Fatalf("pid 203 (mps-control) identity = %v, want ProcessIdentityRegular", got)
+	}
+	if got := mapper.GetProcessIdentity(204); got != ProcessIdentityRegular {
+		t.Fatalf("pid 204 (python3) identity = %v, want ProcessIdentityRegular", got)
+	}
+	if got := mapper.GetProcessIdentity(205); got != ProcessIdentityUnknown {
+		t.Fatalf("pid 205 (empty cmdline) identity = %v, want ProcessIdentityUnknown", got)
+	}
+	if got := mapper.GetProcessIdentity(206); got != ProcessIdentityUnknown {
+		t.Fatalf("pid 206 (missing cmdline) identity = %v, want ProcessIdentityUnknown", got)
+	}
+	if got := mapper.GetProcessIdentity(999); got != ProcessIdentityUnknown {
+		t.Fatalf("pid 999 (missing dir) identity = %v, want ProcessIdentityUnknown", got)
+	}
+
+	// Verify inode change invalidates cached identity.
+	writeCmdline(204, []byte("/usr/bin/nvidia-cuda-mps-server\x00"))
+	if got := mapper.GetProcessIdentity(204); got != ProcessIdentityRegular {
+		t.Fatalf("cached pid 204 identity = %v, want cached ProcessIdentityRegular", got)
+	}
+	mapper.mu.Lock()
+	cached := mapper.pidToIdentity[204]
+	cached.inode = 0
+	mapper.pidToIdentity[204] = cached
+	mapper.mu.Unlock()
+	if got := mapper.GetProcessIdentity(204); got != ProcessIdentityMpsServer {
+		t.Fatalf("reloaded pid 204 identity = %v, want ProcessIdentityMpsServer", got)
+	}
+}
+
+func TestResolvePidExeSymlinkZombieCommNegativeCacheAndBoundedPrune(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	mapper := NewMapper(&config.Config{HostProcMountPoint: root})
+
+	mkPid := func(pid model.Pid, cgroup string, cmdline []byte, comm string, exeTarget string) {
+		t.Helper()
+		dir := filepath.Join(root, strconv.FormatUint(uint64(pid), 10))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if cgroup != "" {
+			if err := os.WriteFile(filepath.Join(dir, "cgroup"), []byte(cgroup), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if cmdline != nil {
+			if err := os.WriteFile(filepath.Join(dir, "cmdline"), cmdline, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if comm != "" {
+			if err := os.WriteFile(filepath.Join(dir, "comm"), []byte(comm), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if exeTarget != "" {
+			if err := os.Symlink(exeTarget, filepath.Join(dir, "exe")); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// 1. Non-Kubernetes systemd cgroup returns (nil, ProcessIdentityRegular, nil) without error and is negative-cached.
+	mkPid(301, "0::/system.slice/host-worker.service\n", []byte("/usr/bin/python3\x00"), "", "")
+	gck, id, err := mapper.ResolvePid(301, 1)
+	if err != nil || gck != nil || id != ProcessIdentityRegular {
+		t.Fatalf("non-K8s ResolvePid = (%+v, %v, %v), want (nil, Regular, nil)", gck, id, err)
+	}
+	// Overwrite cgroup file with a K8s path while keeping directory inode unchanged -> negative cache hit!
+	k8sCgroup := path(
+		v2Prefix,
+		"aaaaaaaa_aaaa_aaaa_aaaa_aaaaaaaaaaaa",
+		"cri-containerd",
+		"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+	)
+	writeCgroupFile(t, root, 301, k8sCgroup)
+	gckCached, err := mapper.GetContainerKey(301)
+	if err != nil || gckCached != nil {
+		t.Fatalf("expected negative-cached non-K8s result (nil, nil), got (%+v, %v)", gckCached, err)
+	}
+
+	// 2. /proc/<pid>/exe symlink identifies deleted nvidia-cuda-mps-server even when cmdline was overwritten.
+	mkPid(
+		302,
+		"0::/system.slice/mps.service\n",
+		[]byte("custom-title\x00"),
+		"",
+		"/usr/bin/nvidia-cuda-mps-server (deleted)",
+	)
+	if _, exeID, exeErr := mapper.ResolvePid(302, 1); exeErr != nil || exeID != ProcessIdentityMpsServer {
+		t.Fatalf("exe symlink ResolvePid = (%v, %v), want (MpsServer, nil)", exeID, exeErr)
+	}
+
+	// 3. Linux zombie (Z) worker with 0-byte cmdline + comm="python3\n" resolves as Regular (not Unknown!).
+	mkPid(303, k8sCgroup, []byte{}, "python3\n", "")
+	if zKey, zID, zErr := mapper.ResolvePid(303, 1); zErr != nil || zKey == nil || zID != ProcessIdentityRegular {
+		t.Fatalf("zombie python3 ResolvePid = (%+v, %v, %v), want (non-nil, Regular, nil)", zKey, zID, zErr)
+	}
+
+	// 4. Zombie with 0-byte cmdline + ambiguous 15-char truncated comm="nvidia-cuda-mps\n" stays Unknown.
+	mkPid(304, k8sCgroup, []byte{}, "nvidia-cuda-mps\n", "")
+	if _, ambID, ambErr := mapper.ResolvePid(304, 1); ambErr != nil || ambID != ProcessIdentityUnknown {
+		t.Fatalf("ambiguous zombie mps comm = (%v, %v), want (Unknown, nil)", ambID, ambErr)
+	}
+
+	// 5. Simulate 500 ephemeral untracked/host/MPS PIDs and verify PruneStalePids bounds cache size.
+	for p := model.Pid(1000); p < 1500; p++ {
+		mkPid(p, "0::/system.slice/ephemeral.service\n", []byte("/usr/bin/nvidia-cuda-mps-server\x00"), "", "")
+		if _, _, pErr := mapper.ResolvePid(p, 10); pErr != nil {
+			t.Fatal(pErr)
+		}
+	}
+	if got := mapper.CachedPidCount(); got < 500 {
+		t.Fatalf("CachedPidCount before prune = %d, want >= 500", got)
+	}
+	// Keep only PID 303 active at pollSeq=100; prune everything idle for >64 polls.
+	if _, _, activeErr := mapper.ResolvePid(303, 100); activeErr != nil {
+		t.Fatal(activeErr)
+	}
+	mapper.PruneStalePids(100, 64)
+	if got := mapper.CachedPidCount(); got != 1 {
+		t.Fatalf("CachedPidCount after PruneStalePids = %d, want 1 (strictly bounded)", got)
+	}
+}
