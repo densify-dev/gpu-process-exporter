@@ -95,7 +95,7 @@ def collect_repo_versions(root: Path) -> dict[str, set[str]]:
     go_mod = root / "go.mod"
     if go_mod.exists():
         for line in go_mod.read_text().splitlines():
-            m = re.match(r"^\s*([^\s/]+(?:/[^\s]+)+)\s+(v\S+)", line)
+            m = re.match(r"^\s*([^\s/]+/\S+)\s+(v\S+)", line)
             if m:
                 versions.setdefault(m.group(1), set()).add(m.group(2))
 

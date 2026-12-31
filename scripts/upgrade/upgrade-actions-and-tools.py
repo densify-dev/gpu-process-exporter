@@ -20,7 +20,8 @@ GOVULNCHECK_RE = re.compile(r"(golang\.org/x/vuln/cmd/govulncheck@)(v\S+)")
 GITLEAKS_RE = re.compile(r"(github\.com/zricethezav/gitleaks/v(\d+)@)(v\S+)")
 GO_LICENSES_RE = re.compile(r"(github\.com/google/go-licenses/v(\d+)@)(v\S+)")
 TRIVY_VERSION_RE = re.compile(
-    r"(uses:\s*aquasecurity/trivy-action@[^\n]+\n\s+with:\n(?:\s+[^\n]+\n)*?\s+version:\s*)(v\S+)"
+    r"(uses:\s*aquasecurity/trivy-action@[^\n]+\n\s+with:\n"
+    r"(?:[ \t][^\n]*\n|\n)*?[ \t]+version:\s*)(v\S+)"
 )
 SYFT_VERSION_RE = re.compile(r"(\bsyft-version:\s*)(v\S+)")
 
