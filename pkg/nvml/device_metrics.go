@@ -120,6 +120,8 @@ type deviceState struct {
 	decUtil               deviceUtilState
 	procUtilCursor        processUtilCursor
 	extProcUtilCursor     processUtilCursor
+	lastProcUtilSampled   bool
+	lastExtUtilSampled    bool
 	gpm                   deviceGpmState
 	slowSnapshot          deviceSlowTelemetry
 }

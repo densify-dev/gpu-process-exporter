@@ -1356,3 +1356,270 @@ func TestContainerUtilizationHidesUnavailableEngineAfterStalenessAndResumesMonot
 		t.Fatalf("recovered SmUtil = %v, want monotonic [190] (never reset to 40)", got)
 	}
 }
+
+func TestFinishedContainerDoesNotDoubleCountAfterCountFailureDuringRetention(t *testing.T) {
+	const (
+		podUID      = "abcdef01-2345-6789-abcd-ef0123456789"
+		containerID = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		uuid        = "gpu-uuid-a"
+	)
+	simTs := uint64(0)
+	smVal := uint32(50)
+	device := &nvmlmock.Device{
+		GetComputeRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			return []nvmlapi.ProcessInfo{{Pid: 31, UsedGpuMemory: 4096}}, nvmlapi.SUCCESS
+		},
+		GetGraphicsRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			return nil, nvmlapi.SUCCESS
+		},
+		GetRunningProcessDetailListFunc: func() (nvmlapi.ProcessDetailList, nvmlapi.Return) {
+			return nvmlapi.ProcessDetailList{}, nvmlapi.ERROR_NOT_SUPPORTED
+		},
+		GetAccountingStatsFunc: func(uint32) (nvmlapi.AccountingStats, nvmlapi.Return) {
+			return nvmlapi.AccountingStats{}, nvmlapi.ERROR_NOT_SUPPORTED
+		},
+		GetProcessUtilizationFunc: func(uint64) ([]nvmlapi.ProcessUtilizationSample, nvmlapi.Return) {
+			return []nvmlapi.ProcessUtilizationSample{
+				{Pid: 31, TimeStamp: simTs, SmUtil: smVal, MemUtil: 10},
+			}, nvmlapi.SUCCESS
+		},
+		GetProcessesUtilizationInfoFunc: func() (nvmlapi.ProcessesUtilizationInfo, nvmlapi.Return) {
+			return nvmlapi.ProcessesUtilizationInfo{}, nvmlapi.ERROR_NOT_SUPPORTED
+		},
+	}
+
+	mc, gmp := newTestProcCollector(t, false, []int{31}, device)
+	gck := &model.GpuContainerKey{PodUid: podUID, ContainerId: containerID}
+	gc := &model.GpuContainer{
+		GpuContainerKey: gck,
+		NodeName:        mc.cfg.NodeName,
+		DeviceLabels:    make(map[string]*model.DeviceModelFingerprint),
+	}
+	setUnexportedField(mc.store, "gpuContainers", map[types.UID]map[string]*model.GpuContainer{
+		podUID: {containerID: gc},
+	})
+	collect := func(countRet nvmlapi.Return) {
+		simTs += 1_000_000
+		mc.collect(
+			func() (int, nvmlapi.Return) {
+				if countRet != nvmlapi.SUCCESS {
+					return 0, countRet
+				}
+				return 1, nvmlapi.SUCCESS
+			},
+			func(int) (nvmlapi.Device, nvmlapi.Return) { return device, nvmlapi.SUCCESS },
+		)
+	}
+
+	// Accumulate SmUtil = 100 across 2 ticks.
+	collect(nvmlapi.SUCCESS)
+	collect(nvmlapi.SUCCESS)
+	if got := gatherCounterValues(t, gmp.SmUtil); len(got) != 1 || math.Abs(got[0]-100) > 1e-6 {
+		t.Fatalf("pre-finish SmUtil = %v, want [100]", got)
+	}
+
+	// Mark container finished and zeroed (simulating TTL retention window while keeping existing DeviceLabels).
+	_, perDevLabels, fp, _, _ := mc.store.GetMetricLabelsAndValues(gck, mc.devices[uuid])
+	gmp.ZeroValues([]model.LabelFingerprint{{Labels: perDevLabels, Fingerprint: fp}})
+	gc.FinishedAt = time.Now()
+
+	// DeviceGetCount failure during retention must NOT clear published flag (DeleteCounterSeries skips zeroed).
+	collect(nvmlapi.ERROR_UNINITIALIZED)
+	if got := gatherCounterValues(t, gmp.SmUtil); len(got) != 1 || math.Abs(got[0]-100) > 1e-6 {
+		t.Fatalf("retained finished SmUtil during count failure = %v, want [100]", got)
+	}
+
+	// Recovery after the 1s outage (2s elapsed since lastSeenTs=2s -> 5% * 2s = +10) must
+	// advance 100 -> 110, NEVER double-count prior 100 to 210!
+	smVal = 5
+	collect(nvmlapi.SUCCESS)
+	if got := gatherCounterValues(t, gmp.SmUtil); len(got) != 1 || math.Abs(got[0]-110) > 1e-6 {
+		t.Fatalf("finished SmUtil after recovery = %v, want [110] (no double-count to 210)", got)
+	}
+}
+
+func newSimpleProcUtilMockDevice(simTs *uint64, smVal, memVal *uint32) *nvmlmock.Device {
+	return &nvmlmock.Device{
+		GetComputeRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			return []nvmlapi.ProcessInfo{{Pid: 31, UsedGpuMemory: 4096}}, nvmlapi.SUCCESS
+		},
+		GetGraphicsRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			return nil, nvmlapi.SUCCESS
+		},
+		GetRunningProcessDetailListFunc: func() (nvmlapi.ProcessDetailList, nvmlapi.Return) {
+			return nvmlapi.ProcessDetailList{}, nvmlapi.ERROR_NOT_SUPPORTED
+		},
+		GetAccountingStatsFunc: func(uint32) (nvmlapi.AccountingStats, nvmlapi.Return) {
+			return nvmlapi.AccountingStats{}, nvmlapi.ERROR_NOT_SUPPORTED
+		},
+		GetProcessUtilizationFunc: func(uint64) ([]nvmlapi.ProcessUtilizationSample, nvmlapi.Return) {
+			return []nvmlapi.ProcessUtilizationSample{
+				{Pid: 31, TimeStamp: *simTs, SmUtil: *smVal, MemUtil: *memVal},
+			}, nvmlapi.SUCCESS
+		},
+		GetProcessesUtilizationInfoFunc: func() (nvmlapi.ProcessesUtilizationInfo, nvmlapi.Return) {
+			return nvmlapi.ProcessesUtilizationInfo{}, nvmlapi.ERROR_NOT_SUPPORTED
+		},
+	}
+}
+
+func TestPersistentHandleLookupUnknownExpiresContainerCapacityAndUtilization(t *testing.T) {
+	simTs := uint64(0)
+	smVal, memVal := uint32(50), uint32(20)
+	device := newSimpleProcUtilMockDevice(&simTs, &smVal, &memVal)
+
+	mc, gmp := newTestProcCollector(t, false, []int{31}, device)
+	handleRet := nvmlapi.SUCCESS
+	step := func(n int) {
+		for i := 0; i < n; i++ {
+			simTs += 1_000_000
+			mc.collect(
+				func() (int, nvmlapi.Return) { return 1, nvmlapi.SUCCESS },
+				func(int) (nvmlapi.Device, nvmlapi.Return) {
+					if handleRet != nvmlapi.SUCCESS {
+						return nil, handleRet
+					}
+					return device, nvmlapi.SUCCESS
+				},
+			)
+		}
+	}
+
+	step(1)
+	if got := gatherGaugeValues(t, gmp.MemoryTotalBytes); len(got) != 1 {
+		t.Fatalf("healthy MemoryTotalBytes = %v, want 1 series", got)
+	}
+	if got := gatherCounterValues(t, gmp.SmUtil); len(got) != 1 || math.Abs(got[0]-50) > 1e-6 {
+		t.Fatalf("healthy SmUtil = %v, want [50]", got)
+	}
+
+	// Persistent ERROR_UNKNOWN handle lookup expires device publishability AND container capacity/util!
+	handleRet = nvmlapi.ERROR_UNKNOWN
+	step(int(mc.utilStalenessTicks()) + 2)
+	if got := gatherGaugeValues(t, gmp.MemoryTotalBytes); len(got) != 0 {
+		t.Fatalf("MemoryTotalBytes after persistent handle ERROR_UNKNOWN = %v, want empty", got)
+	}
+	if got := gatherCounterValues(t, gmp.SmUtil); len(got) != 0 {
+		t.Fatalf("SmUtil after persistent handle ERROR_UNKNOWN = %v, want empty", got)
+	}
+
+	// Recovery republishes MemoryTotalBytes and resumes SmUtil monotonically (> 50)!
+	handleRet = nvmlapi.SUCCESS
+	step(1)
+	if got := gatherGaugeValues(t, gmp.MemoryTotalBytes); len(got) != 1 {
+		t.Fatalf("recovered MemoryTotalBytes = %v, want 1 series", got)
+	}
+	if got := gatherCounterValues(t, gmp.SmUtil); len(got) != 1 || got[0] <= 50 {
+		t.Fatalf("recovered SmUtil = %v, want > 50", got)
+	}
+}
+
+func TestPersistentProcessAndUtilErrorsAgeUnvisitedContainerWhileIdlePreservesCounter(t *testing.T) {
+	simTs := uint64(0)
+	procListRet := nvmlapi.SUCCESS
+	utilRet := nvmlapi.SUCCESS
+	hasRunningProc := true
+	smVal := uint32(50)
+	device := &nvmlmock.Device{
+		GetComputeRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			if procListRet != nvmlapi.SUCCESS {
+				return nil, procListRet
+			}
+			if !hasRunningProc {
+				return nil, nvmlapi.SUCCESS
+			}
+			return []nvmlapi.ProcessInfo{{Pid: 31, UsedGpuMemory: 4096}}, nvmlapi.SUCCESS
+		},
+		GetGraphicsRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			return nil, procListRet
+		},
+		GetRunningProcessDetailListFunc: func() (nvmlapi.ProcessDetailList, nvmlapi.Return) {
+			return nvmlapi.ProcessDetailList{}, nvmlapi.ERROR_NOT_SUPPORTED
+		},
+		GetAccountingStatsFunc: func(uint32) (nvmlapi.AccountingStats, nvmlapi.Return) {
+			return nvmlapi.AccountingStats{}, nvmlapi.ERROR_NOT_SUPPORTED
+		},
+		GetProcessUtilizationFunc: func(uint64) ([]nvmlapi.ProcessUtilizationSample, nvmlapi.Return) {
+			if utilRet != nvmlapi.SUCCESS {
+				return nil, utilRet
+			}
+			if !hasRunningProc {
+				return nil, nvmlapi.ERROR_NOT_FOUND
+			}
+			return []nvmlapi.ProcessUtilizationSample{
+				{Pid: 31, TimeStamp: simTs, SmUtil: smVal, MemUtil: 10},
+			}, nvmlapi.SUCCESS
+		},
+		GetProcessesUtilizationInfoFunc: func() (nvmlapi.ProcessesUtilizationInfo, nvmlapi.Return) {
+			return nvmlapi.ProcessesUtilizationInfo{}, nvmlapi.ERROR_NOT_SUPPORTED
+		},
+	}
+
+	mc, gmp := newTestProcCollector(t, false, []int{31}, device)
+	step := func(n int) {
+		for i := 0; i < n; i++ {
+			simTs += 1_000_000
+			mc.collect(
+				func() (int, nvmlapi.Return) { return 1, nvmlapi.SUCCESS },
+				func(int) (nvmlapi.Device, nvmlapi.Return) { return device, nvmlapi.SUCCESS },
+			)
+		}
+	}
+
+	// Accumulate SmUtil = 100.
+	step(2)
+	if got := gatherCounterValues(t, gmp.SmUtil); len(got) != 1 || math.Abs(got[0]-100) > 1e-6 {
+		t.Fatalf("healthy SmUtil = %v, want [100]", got)
+	}
+
+	// Healthy idle (process exits cleanly, utilization returns ERROR_NOT_FOUND) MUST keep counter visible.
+	hasRunningProc = false
+	step(int(mc.utilStalenessTicks()) + 3)
+	if got := gatherCounterValues(t, gmp.SmUtil); len(got) != 1 || math.Abs(got[0]-100) > 1e-6 {
+		t.Fatalf("idle SmUtil after clean process exit = %v, want preserved [100]", got)
+	}
+
+	// Persistent process-list + utilization ERROR_NO_PERMISSION leaves container absent from currentMetrics,
+	// yet MUST age and hide the stale counter once staleness elapses!
+	procListRet = nvmlapi.ERROR_NO_PERMISSION
+	utilRet = nvmlapi.ERROR_NO_PERMISSION
+	step(int(mc.utilStalenessTicks()) + 1)
+	if got := gatherCounterValues(t, gmp.SmUtil); len(got) != 0 {
+		t.Fatalf("SmUtil after persistent process/util ERROR_NO_PERMISSION = %v, want hidden []", got)
+	}
+
+	// Recovery with +30 resumes monotonically from 100 -> 130!
+	procListRet = nvmlapi.SUCCESS
+	utilRet = nvmlapi.SUCCESS
+	hasRunningProc = true
+	smVal = 30
+	step(1)
+	if got := gatherCounterValues(t, gmp.SmUtil); len(got) != 1 || math.Abs(got[0]-130) > 1e-6 {
+		t.Fatalf("recovered SmUtil after unvisited failure = %v, want [130]", got)
+	}
+}
+
+func TestPruneExitedContainerStatesClearsBothUtilAndMemoryTotalMaps(t *testing.T) {
+	simTs := uint64(0)
+	smVal, memVal := uint32(25), uint32(10)
+	device := newSimpleProcUtilMockDevice(&simTs, &smVal, &memVal)
+
+	mc, _ := newTestProcCollector(t, false, []int{31}, device)
+	simTs += 1_000_000
+	mc.collect(
+		func() (int, nvmlapi.Return) { return 1, nvmlapi.SUCCESS },
+		func(int) (nvmlapi.Device, nvmlapi.Return) { return device, nvmlapi.SUCCESS },
+	)
+	if len(mc.containerUtilStates) != 1 || len(mc.reportedMemoryTotal) != 1 {
+		t.Fatalf("pre-prune map sizes: util=%d memTotal=%d, want 1 and 1",
+			len(mc.containerUtilStates), len(mc.reportedMemoryTotal))
+	}
+
+	// Simulate TTL purge removing the container from Store: pruning must clear BOTH maps.
+	setUnexportedField(mc.store, "gpuContainers", map[types.UID]map[string]*model.GpuContainer{})
+	mc.pruneExitedContainerStates()
+	if len(mc.containerUtilStates) != 0 || len(mc.reportedMemoryTotal) != 0 {
+		t.Fatalf("post-prune map sizes: util=%d memTotal=%d, want 0 and 0",
+			len(mc.containerUtilStates), len(mc.reportedMemoryTotal))
+	}
+}

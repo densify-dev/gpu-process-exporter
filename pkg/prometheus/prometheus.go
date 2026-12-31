@@ -285,15 +285,17 @@ func (gmp *GpuMetricsProvider) DeleteCounterSeries(
 	cvec *prometheus.CounterVec,
 	labels []string,
 	fingerprint uint64,
-) {
+) bool {
 	if gmp == nil || cvec == nil {
-		return
+		return false
 	}
 	gmp.zeroedMu.Lock()
 	defer gmp.zeroedMu.Unlock()
-	if !gmp.zeroedPerDevice[fingerprint] {
-		cvec.DeleteLabelValues(labels...)
+	if gmp.zeroedPerDevice[fingerprint] {
+		return false
 	}
+	cvec.DeleteLabelValues(labels...)
+	return true
 }
 
 func (gmp *GpuMetricsProvider) DeleteAccountingValues(labels []string) {

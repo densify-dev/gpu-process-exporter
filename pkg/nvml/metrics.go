@@ -46,6 +46,7 @@ type resolvedPid struct {
 }
 
 type reportedDeviceLabel struct {
+	gck    model.GpuContainerKey
 	uuid   string
 	labels []string
 }
@@ -586,6 +587,8 @@ func (mc *MetricsCollector) collectDevice(
 	if state == nil || state.invalidated {
 		return sharedGpuSamples{}
 	}
+	state.lastProcUtilSampled = false
+	state.lastExtUtilSampled = false
 	info := state.info
 	accountingStatsMap := make(map[uint32]nvml.AccountingStats)
 	accountingStatsKnown := make(map[uint32]bool)
@@ -781,6 +784,10 @@ func (mc *MetricsCollector) collectUtilization(
 	intraContainerMps map[model.GpuContainerKey]bool,
 ) sharedGpuSamples {
 	res := mc.readUnifiedProcessUtilization(uuid, device, state)
+	if state != nil {
+		state.lastProcUtilSampled = res.procSampled
+		state.lastExtUtilSampled = res.extSampled
+	}
 	if len(res.procByPid) > 0 {
 		mc.applyProcessUtilizationRecords(
 			uuid,
@@ -983,6 +990,7 @@ func (mc *MetricsCollector) reportMetrics(
 	reportedMemory := make(map[uint64][]string, len(mc.reportedMemory))
 	reportedProtectedMemory := make(map[uint64][]string, len(mc.reportedProtectedMemory))
 	reportedAccounting := make(map[uint64][]string, len(mc.reportedAccounting))
+	visitedUtil := make(map[uint64]bool, len(currentMetrics))
 	for gck, perContainerMetrics := range currentMetrics {
 		for uuid, perDeviceMetrics := range perContainerMetrics {
 			mc.reportContainerDeviceMetrics(
@@ -992,6 +1000,7 @@ func (mc *MetricsCollector) reportMetrics(
 				reportedMemory,
 				reportedProtectedMemory,
 				reportedAccounting,
+				visitedUtil,
 			)
 		}
 	}
@@ -1007,23 +1016,24 @@ func (mc *MetricsCollector) reportMetrics(
 		mc.gmp.DeleteAccountingValues(labels)
 	}
 	mc.reportedAccounting = reportedAccounting
-	mc.reconcileUnavailableDeviceContainerSeries()
+	mc.reconcileUnavailableDeviceContainerSeries(visitedUtil)
 }
 
-func (mc *MetricsCollector) reconcileUnavailableDeviceContainerSeries() {
+func (mc *MetricsCollector) reconcileUnavailableDeviceContainerSeries(visitedUtil map[uint64]bool) {
 	isUnavailableDevice := func(uuid string) bool {
-		if mc.countFailed {
+		if mc.countFailed || mc.devices[uuid] == nil {
 			return true
 		}
-		if st := mc.deviceStates[uuid]; st != nil && st.invalidated {
-			return true
+		if st := mc.deviceStates[uuid]; st != nil {
+			return !mc.isDeviceStatePublishable(st)
 		}
-		return mc.devices[uuid] == nil
+		return false
 	}
 	mc.clearReportedMemoryTotals(isUnavailableDevice)
 	mc.hidePublishedContainerUtilCounters(isUnavailableDevice)
+	mc.ageUnvisitedContainerUtilCounters(visitedUtil)
 	if mc.tickCount%pidCachePruneCadenceTicks == pidCachePruneCadenceTicks-1 {
-		mc.pruneContainerUtilStates()
+		mc.pruneExitedContainerStates()
 	}
 }
 
@@ -1043,20 +1053,62 @@ func (mc *MetricsCollector) hidePublishedContainerUtilCounters(shouldHide func(u
 		}
 		for eng := containerUtilEngine(0); eng < containerUtilEngineCount; eng++ {
 			if st.engines[eng].published {
-				mc.gmp.DeleteCounterSeries(mc.containerUtilCounterVec(eng), st.labels, fp)
-				st.engines[eng].published = false
+				if mc.gmp.DeleteCounterSeries(mc.containerUtilCounterVec(eng), st.labels, fp) {
+					st.engines[eng].published = false
+				}
 			}
 		}
 	}
 }
 
-func (mc *MetricsCollector) pruneContainerUtilStates() {
-	if mc.store == nil || len(mc.containerUtilStates) == 0 {
+func (mc *MetricsCollector) ageUnvisitedContainerUtilCounters(visitedUtil map[uint64]bool) {
+	if len(mc.containerUtilStates) == 0 {
+		return
+	}
+	stalenessTicks := mc.utilStalenessTicks()
+	for fp, st := range mc.containerUtilStates {
+		if visitedUtil[fp] {
+			continue
+		}
+		devState := mc.deviceStates[st.uuid]
+		if devState == nil || !mc.isDeviceStatePublishable(devState) {
+			continue
+		}
+		for eng := containerUtilEngine(0); eng < containerUtilEngineCount; eng++ {
+			es := &st.engines[eng]
+			if !es.published {
+				continue
+			}
+			sampled := devState.lastProcUtilSampled
+			if eng == containerUtilOfa || eng == containerUtilJpg {
+				sampled = devState.lastExtUtilSampled
+			}
+			if sampled {
+				es.unavailableStreak = 0
+				continue
+			}
+			es.unavailableStreak++
+			if es.unavailableStreak > stalenessTicks {
+				if mc.gmp.DeleteCounterSeries(mc.containerUtilCounterVec(eng), st.labels, fp) {
+					es.published = false
+				}
+			}
+		}
+	}
+}
+
+func (mc *MetricsCollector) pruneExitedContainerStates() {
+	if mc.store == nil {
 		return
 	}
 	for fp, st := range mc.containerUtilStates {
 		if !mc.store.HasContainer(&st.gck) {
 			delete(mc.containerUtilStates, fp)
+		}
+	}
+	for fp, entry := range mc.reportedMemoryTotal {
+		if !mc.store.HasContainer(&entry.gck) {
+			delete(mc.reportedMemoryTotal, fp)
 		}
 	}
 }
@@ -1068,6 +1120,7 @@ func (mc *MetricsCollector) reportContainerDeviceMetrics(
 	reportedMemory map[uint64][]string,
 	reportedProtectedMemory map[uint64][]string,
 	reportedAccounting map[uint64][]string,
+	visitedUtil map[uint64]bool,
 ) {
 	if st := mc.deviceStates[uuid]; st != nil && st.invalidated {
 		return
@@ -1084,6 +1137,7 @@ func (mc *MetricsCollector) reportContainerDeviceMetrics(
 	if finished {
 		// Container has already been zeroed and staged for TTL purge: allow only final utilization
 		// counter increments on already-registered series without resurrecting live gauges.
+		visitedUtil[fingerprint] = true
 		mc.reportUtilizationMetrics(gck, uuid, fingerprint, perDeviceLabels, perDeviceMetrics, true)
 		return
 	}
@@ -1104,7 +1158,7 @@ func (mc *MetricsCollector) reportContainerDeviceMetrics(
 		if mc.reportedMemoryTotal == nil {
 			mc.reportedMemoryTotal = make(map[uint64]reportedDeviceLabel)
 		}
-		mc.reportedMemoryTotal[fingerprint] = reportedDeviceLabel{uuid: uuid, labels: perDeviceLabels}
+		mc.reportedMemoryTotal[fingerprint] = reportedDeviceLabel{gck: *gck, uuid: uuid, labels: perDeviceLabels}
 		memoryFootprint = 100.0 * memory / totalMemory
 		footprintKnown = true
 	} else {
@@ -1131,6 +1185,7 @@ func (mc *MetricsCollector) reportContainerDeviceMetrics(
 	if protectedMemoryKnown {
 		reportedProtectedMemory[fingerprint] = perDeviceLabels
 	}
+	visitedUtil[fingerprint] = true
 	mc.reportUtilizationMetrics(gck, uuid, fingerprint, perDeviceLabels, perDeviceMetrics, false)
 	if devInfo.AccountingEnabled {
 		mc.reportAccountingMetrics(perDeviceLabels, perDeviceMetrics)
@@ -1266,8 +1321,9 @@ func (mc *MetricsCollector) reportUtilizationMetrics(
 		if !finished && es.published {
 			es.unavailableStreak++
 			if es.unavailableStreak > stalenessTicks {
-				mc.gmp.DeleteCounterSeries(cvec, perDeviceLabels, fingerprint)
-				es.published = false
+				if mc.gmp.DeleteCounterSeries(cvec, perDeviceLabels, fingerprint) {
+					es.published = false
+				}
 			}
 		}
 	}

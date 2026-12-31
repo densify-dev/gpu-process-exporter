@@ -129,7 +129,11 @@ Exported metrics:
 or
 (
   max_over_time(kubex_gpu_device_xid_errors_total[5m])
-  > max_over_time(kubex_gpu_device_xid_errors_total[5m] offset 5m)
+  != max_over_time(kubex_gpu_device_xid_errors_total[5m] offset 5m)
+)
+or
+(
+  resets(kubex_gpu_device_xid_errors_total[5m]) > 0
 )
 ```
 
