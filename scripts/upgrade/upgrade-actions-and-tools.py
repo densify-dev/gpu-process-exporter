@@ -35,6 +35,7 @@ class Change:
     old_sha: str | None = None
     new_sha: str | None = None
     major_bump: bool = False
+    major_skipped: bool = False
     applied: bool = False
     note: str = ""
 
@@ -95,6 +96,109 @@ def github_tag_commit_sha(repo: str, tag: str, cache: dict[tuple[str, str], str]
     return cache[key]
 
 
+def update_versioned_tool(
+    name: str,
+    pattern: re.Pattern[str],
+    files: list[Path],
+    file_texts: dict[Path, str],
+    latest_fn,
+    apply_changes: bool,
+    allow_major: bool,
+    changes: list[Change],
+    major_note: str = "SKIPPED major bump",
+) -> None:
+    seen_versions = sorted(
+        {m.group(2) for p in files if p in file_texts for m in pattern.finditer(file_texts[p])}
+    )
+    if not seen_versions:
+        return
+    latest = latest_fn()
+    updates: dict[str, str] = {}
+    for cur in seen_versions:
+        major = is_major_bump(cur, latest)
+        major_skipped = major and not allow_major
+        should_apply = apply_changes and (cur != latest) and not major_skipped
+        note = major_note if major_skipped else ""
+        if should_apply:
+            updates[cur] = latest
+        changes.append(
+            Change(
+                "tool",
+                name,
+                cur,
+                latest,
+                major_bump=major,
+                major_skipped=major_skipped,
+                applied=should_apply,
+                note=note,
+            )
+        )
+    if not updates:
+        return
+    for p in files:
+        if p not in file_texts:
+            continue
+        file_texts[p] = pattern.sub(
+            lambda m: f"{m.group(1)}{updates[m.group(2)]}" if m.group(2) in updates else m.group(0),
+            file_texts[p],
+        )
+
+
+def update_go_major_tool(
+    name: str,
+    pattern: re.Pattern[str],
+    files: list[Path],
+    file_texts: dict[Path, str],
+    latest_fn,
+    apply_changes: bool,
+    changes: list[Change],
+) -> None:
+    seen_versions = sorted(
+        {
+            (int(m.group(2)), m.group(3))
+            for p in files
+            if p in file_texts
+            for m in pattern.finditer(file_texts[p])
+        }
+    )
+    if not seen_versions:
+        return
+    latest = latest_fn()
+    latest_maj = major_version(latest)
+    updates: dict[tuple[int, str], str] = {}
+    for mod_major, cur in seen_versions:
+        major = latest_maj is not None and latest_maj > mod_major
+        should_apply = apply_changes and (cur != latest) and not major
+        note = "SKIPPED major bump (Go module path /vN must also change)" if major else ""
+        if should_apply:
+            updates[(mod_major, cur)] = latest
+        changes.append(
+            Change(
+                "tool",
+                name,
+                cur,
+                latest,
+                major_bump=major,
+                major_skipped=major,
+                applied=should_apply,
+                note=note,
+            )
+        )
+    if not updates:
+        return
+    for p in files:
+        if p not in file_texts:
+            continue
+        file_texts[p] = pattern.sub(
+            lambda m: (
+                f"{m.group(1)}{updates[(int(m.group(2)), m.group(3))]}"
+                if (int(m.group(2)), m.group(3)) in updates
+                else m.group(0)
+            ),
+            file_texts[p],
+        )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -130,18 +234,14 @@ def main() -> int:
         if p.exists():
             file_texts[p] = p.read_text()
 
-    # 1. Discover and check all SHA-pinned GitHub Actions across workflows.
-    seen_actions: dict[str, tuple[str, str]] = {}
+    # 1. Discover and check every distinct SHA-pinned GitHub Action (ref, version, SHA) across workflows.
+    seen_actions: set[tuple[str, str, str]] = set()
     for wf in wf_files:
         for m in ACTION_RE.finditer(file_texts[wf]):
-            action_ref = m.group(2)
-            # Handle sub-path actions like owner/repo/path
-            parts = action_ref.split("/")
-            gh_repo = f"{parts[0]}/{parts[1]}"
-            seen_actions.setdefault(action_ref, (m.group(5), m.group(3)))
+            seen_actions.add((m.group(2), m.group(5), m.group(3)))
 
-    action_updates: dict[str, tuple[str, str]] = {}
-    for action_ref, (cur_ver, cur_sha) in sorted(seen_actions.items()):
+    action_updates: dict[tuple[str, str, str], tuple[str, str]] = {}
+    for action_ref, cur_ver, cur_sha in sorted(seen_actions):
         parts = action_ref.split("/")
         gh_repo = f"{parts[0]}/{parts[1]}"
         latest_tag = github_latest_release(gh_repo, rel_cache)
@@ -154,12 +254,13 @@ def main() -> int:
             )
             continue
 
-        should_apply = apply_changes and (not major or args.allow_major)
+        major_skipped = major and not args.allow_major
+        should_apply = apply_changes and not major_skipped
         note = ""
-        if major and not args.allow_major:
+        if major_skipped:
             note = "SKIPPED major bump (review release notes; pass --allow-major to apply)"
         if should_apply:
-            action_updates[action_ref] = (latest_tag, latest_sha)
+            action_updates[(action_ref, cur_ver, cur_sha)] = (latest_tag, latest_sha)
         changes.append(
             Change(
                 "action",
@@ -169,6 +270,7 @@ def main() -> int:
                 cur_sha,
                 latest_sha,
                 major_bump=major,
+                major_skipped=major_skipped,
                 applied=should_apply,
                 note=note,
             )
@@ -179,117 +281,85 @@ def main() -> int:
             break
 
         def _replace_action(m: re.Match[str]) -> str:
-            ref = m.group(2)
-            if ref not in action_updates:
+            key = (m.group(2), m.group(5), m.group(3))
+            if key not in action_updates:
                 return m.group(0)
-            new_tag, new_sha = action_updates[ref]
-            return f"{m.group(1)}{ref}@{new_sha}{m.group(4)}{new_tag}"
+            new_tag, new_sha = action_updates[key]
+            return f"{m.group(1)}{m.group(2)}@{new_sha}{m.group(4)}{new_tag}"
 
         file_texts[wf] = ACTION_RE.sub(_replace_action, file_texts[wf])
 
     # 2. Pinned tools
     # 2a. golangci-lint in Makefile
-    if makefile in file_texts:
-        m = MAKEFILE_LINTER_RE.search(file_texts[makefile])
-        if m:
-            cur = m.group(2)
-            latest = github_latest_release("golangci/golangci-lint", rel_cache)
-            major = is_major_bump(cur, latest)
-            should_apply = apply_changes and (cur != latest) and (not major or args.allow_major)
-            note = "SKIPPED major bump (update v2 module path in Makefile too)" if (major and not args.allow_major) else ""
-            if should_apply:
-                file_texts[makefile] = MAKEFILE_LINTER_RE.sub(
-                    rf"\g<1>{latest}", file_texts[makefile]
-                )
-            changes.append(Change("tool", "golangci-lint", cur, latest, major_bump=major, applied=should_apply, note=note))
+    update_versioned_tool(
+        "golangci-lint",
+        MAKEFILE_LINTER_RE,
+        [makefile],
+        file_texts,
+        lambda: github_latest_release("golangci/golangci-lint", rel_cache),
+        apply_changes,
+        args.allow_major,
+        changes,
+        major_note="SKIPPED major bump (update v2 module path in Makefile too)",
+    )
 
     # 2b. govulncheck in workflows
-    govuln_cur = None
-    for wf in wf_files:
-        m = GOVULNCHECK_RE.search(file_texts[wf])
-        if m:
-            govuln_cur = m.group(2)
-            break
-    if govuln_cur:
-        latest = go_latest_module_version("golang.org/x/vuln")
-        major = is_major_bump(govuln_cur, latest)
-        should_apply = apply_changes and (govuln_cur != latest) and (not major or args.allow_major)
-        note = "SKIPPED major bump" if (major and not args.allow_major) else ""
-        if should_apply:
-            for wf in wf_files:
-                file_texts[wf] = GOVULNCHECK_RE.sub(rf"\g<1>{latest}", file_texts[wf])
-        changes.append(Change("tool", "govulncheck", govuln_cur, latest, major_bump=major, applied=should_apply, note=note))
+    update_versioned_tool(
+        "govulncheck",
+        GOVULNCHECK_RE,
+        wf_files,
+        file_texts,
+        lambda: go_latest_module_version("golang.org/x/vuln"),
+        apply_changes,
+        args.allow_major,
+        changes,
+    )
 
     # 2c. gitleaks in workflows
-    gitleaks_cur = None
-    gitleaks_mod_major = None
-    for wf in wf_files:
-        m = GITLEAKS_RE.search(file_texts[wf])
-        if m:
-            gitleaks_mod_major = int(m.group(2))
-            gitleaks_cur = m.group(3)
-            break
-    if gitleaks_cur:
-        latest = github_latest_release("gitleaks/gitleaks", rel_cache)
-        latest_maj = major_version(latest)
-        major = latest_maj is not None and gitleaks_mod_major is not None and latest_maj > gitleaks_mod_major
-        should_apply = apply_changes and (gitleaks_cur != latest) and not major
-        note = "SKIPPED major bump (Go module path /vN must also change)" if major else ""
-        if should_apply:
-            for wf in wf_files:
-                file_texts[wf] = GITLEAKS_RE.sub(rf"\g<1>{latest}", file_texts[wf])
-        changes.append(Change("tool", "gitleaks", gitleaks_cur, latest, major_bump=major, applied=should_apply, note=note))
+    update_go_major_tool(
+        "gitleaks",
+        GITLEAKS_RE,
+        wf_files,
+        file_texts,
+        lambda: github_latest_release("gitleaks/gitleaks", rel_cache),
+        apply_changes,
+        changes,
+    )
 
     # 2d. Trivy CLI version in workflows
-    trivy_cur = None
-    for wf in wf_files:
-        m = TRIVY_VERSION_RE.search(file_texts[wf])
-        if m:
-            trivy_cur = m.group(2)
-            break
-    if trivy_cur:
-        latest = github_latest_release("aquasecurity/trivy", rel_cache)
-        major = is_major_bump(trivy_cur, latest)
-        should_apply = apply_changes and (trivy_cur != latest) and (not major or args.allow_major)
-        note = "SKIPPED major bump" if (major and not args.allow_major) else ""
-        if should_apply:
-            for wf in wf_files:
-                file_texts[wf] = TRIVY_VERSION_RE.sub(rf"\g<1>{latest}", file_texts[wf])
-        changes.append(Change("tool", "aquasecurity/trivy", trivy_cur, latest, major_bump=major, applied=should_apply, note=note))
+    update_versioned_tool(
+        "aquasecurity/trivy",
+        TRIVY_VERSION_RE,
+        wf_files,
+        file_texts,
+        lambda: github_latest_release("aquasecurity/trivy", rel_cache),
+        apply_changes,
+        args.allow_major,
+        changes,
+    )
 
     # 2e. Syft CLI version in workflows
-    syft_cur = None
-    for wf in wf_files:
-        m = SYFT_VERSION_RE.search(file_texts[wf])
-        if m:
-            syft_cur = m.group(2)
-            break
-    if syft_cur:
-        latest = github_latest_release("anchore/syft", rel_cache)
-        major = is_major_bump(syft_cur, latest)
-        should_apply = apply_changes and (syft_cur != latest) and (not major or args.allow_major)
-        note = "SKIPPED major bump" if (major and not args.allow_major) else ""
-        if should_apply:
-            for wf in wf_files:
-                file_texts[wf] = SYFT_VERSION_RE.sub(rf"\g<1>{latest}", file_texts[wf])
-        changes.append(Change("tool", "anchore/syft", syft_cur, latest, major_bump=major, applied=should_apply, note=note))
+    update_versioned_tool(
+        "anchore/syft",
+        SYFT_VERSION_RE,
+        wf_files,
+        file_texts,
+        lambda: github_latest_release("anchore/syft", rel_cache),
+        apply_changes,
+        args.allow_major,
+        changes,
+    )
 
     # 2f. go-licenses/v2 in Dockerfile
-    if dockerfile in file_texts:
-        m = GO_LICENSES_RE.search(file_texts[dockerfile])
-        if m:
-            mod_major = int(m.group(2))
-            cur = m.group(3)
-            latest = github_latest_release("google/go-licenses", rel_cache)
-            latest_maj = major_version(latest)
-            major = latest_maj is not None and latest_maj > mod_major
-            should_apply = apply_changes and (cur != latest) and not major
-            note = "SKIPPED major bump (Go module path /vN must also change)" if major else ""
-            if should_apply:
-                file_texts[dockerfile] = GO_LICENSES_RE.sub(
-                    rf"\g<1>{latest}", file_texts[dockerfile]
-                )
-            changes.append(Change("tool", "google/go-licenses", cur, latest, major_bump=major, applied=should_apply, note=note))
+    update_go_major_tool(
+        "google/go-licenses",
+        GO_LICENSES_RE,
+        [dockerfile],
+        file_texts,
+        lambda: github_latest_release("google/go-licenses", rel_cache),
+        apply_changes,
+        changes,
+    )
 
     # Write modified files when --apply is enabled
     if apply_changes:
@@ -305,7 +375,7 @@ def main() -> int:
             status = "OK"
         elif c.applied:
             status = "UPDATED"
-        elif c.major_bump and not args.allow_major:
+        elif c.major_skipped:
             status = "MAJOR!"
             skipped_major += 1
         else:
