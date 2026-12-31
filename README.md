@@ -10,7 +10,7 @@ The project is owned by Evenkeel Inc. d/b/a Kubex and licensed under Apache Lice
 
 Use this exporter when you want both per-container GPU attribution (`kubex_gpu_container_*`) and core DCGM-default physical GPU device telemetry (`kubex_gpu_device_*`) from a single lightweight NVML DaemonSet without deploying `nv-hostengine`. It is designed for Linux Kubernetes nodes running NVIDIA GPUs and a container runtime that exposes host process and container metadata to privileged DaemonSet pods.
 
-With `COLLECT_DEVICE_METRICS=true` (the default), this exporter covers the enabled default metric set of DCGM Exporter (`4.8.4` default/DCP, `4.9.0`, and `4.10.0`). Keep DCGM Exporter alongside it only when you need per-metric fallback for MIG slice-level telemetry, pre-Hopper/Ada DCP profiling fields (`gr_engine_active`, `tensor_active`, `dram_active` on Volta/Turing/Ampere/Ada), or non-default diagnostic DCGM fields.
+With `COLLECT_DEVICE_METRICS=true` (the default), this exporter covers the enabled default metric set of DCGM Exporter (`4.8.4` default/DCP, `4.9.0`, and `4.10.0`), except `DCGM_FI_DEV_VGPU_LICENSE_STATUS` (intentionally omitted hypervisor vGPU license state) and architecture/mode-scoped gaps noted below. Keep DCGM Exporter alongside it only when you need per-metric fallback for MIG slice-level telemetry, pre-Hopper/Ada DCP profiling fields (`gr_engine_active`, `tensor_active`, `dram_active` on Volta/Turing/Ampere/Ada), or non-default diagnostic DCGM fields.
 
 ## Assumptions
 
@@ -35,9 +35,9 @@ Helm is the easiest way to use this exporter. [Get the chart here](https://githu
 | `EXPORTER_ENDPOINT` | `/metrics` | no | HTTP path for Prometheus metrics. |
 | `EXPORTER_PORT` | `9494` | no | Metrics port. Must be between 1024 and 65535. |
 | `REPORT_ZERO_MEDIA_UTILIZATION` | `false` | no | Report zero utilization counters for media engines (`enc`, `dec`, `ofa`, `jpg`) when NVML utilization queries succeed for an idle process. |
-| `COLLECT_DEVICE_METRICS` | `true` | no | Collect DCGM-default physical GPU device telemetry (`kubex_gpu_device_*`). When `false`, `kubex_gpu_device_memory_total_bytes` is still exported for Autotuner compatibility and `GetSamples` container utilization remains active. |
+| `COLLECT_DEVICE_METRICS` | `true` | no | Collect DCGM-default physical GPU device telemetry (`kubex_gpu_device_*`). When `false`, `kubex_gpu_device_memory_total_bytes` (with slow-tier validity refreshes) and `kubex_gpu_container_*` collection remain active (including `GetSamples`-bracketed container utilization and MPS/Confidential Compute attribution). |
 | `COLLECT_GPM_METRICS` | `true` | no | Collect Hopper+ NVML GPM profiling counters (`gr_engine_active`, `tensor_active`, `dram_active`) and GPM interval-averaged PCIe throughput when `COLLECT_DEVICE_METRICS=true`. When `false`, PCIe throughput still falls back to NVML `GetPcieThroughput`. |
-| `DEVICE_METRICS_POLL_INTERVAL` | `max(5s, DRIVER_POLL_INTERVAL)` | no | Slow-tier polling interval for point-in-time device gauges, batched NVML field values, and 2-sample GPM (staggered across GPUs). Must be `>= DRIVER_POLL_INTERVAL` when `COLLECT_DEVICE_METRICS=true`; no divisibility requirement against `SCRAPE_INTERVAL`. |
+| `DEVICE_METRICS_POLL_INTERVAL` | `max(5s, DRIVER_POLL_INTERVAL)` | no | Slow-tier polling interval for point-in-time device gauges, batched NVML field values, and 2-sample GPM (staggered across GPUs). Must be `>= DRIVER_POLL_INTERVAL` when `COLLECT_DEVICE_METRICS=true`; no divisibility requirement against `SCRAPE_INTERVAL`. Quantized to the driver tick grid by rounding **up** (`ceil(DEVICE_METRICS_POLL_INTERVAL / DRIVER_POLL_INTERVAL) * DRIVER_POLL_INTERVAL`, e.g., `2s` driver / `7s` device runs every `8s`). |
 | `NVML_SEARCH_PATH` | auto-detect | no | Host path containing `libnvidia-ml.so` if auto-detection does not find it. |
 
 ## Metrics
@@ -81,7 +81,7 @@ Exported metrics:
 | `kubex_gpu_container_accounting_start_time_us` | gauge | Accounting start time in microseconds since epoch. |
 | `kubex_gpu_container_accounting_is_running` | gauge | `1` if the process is still running, `0` otherwise. |
 | `kubex_gpu_device_memory_total_bytes` | gauge | Physical GPU memory capacity from NVML, with one series per GPU, including idle GPUs. Always exported when capacity is known (even if `COLLECT_DEVICE_METRICS=false`). Labels: `node`, `gpu_uuid`, and `gpu_model`. |
-| `kubex_gpu_device_memory_used_bytes` | gauge | Used physical GPU framebuffer memory in bytes (reported verbatim from `nvmlDeviceGetMemoryInfo_v2().Used`, matching `DCGM_FI_DEV_FB_USED`). |
+| `kubex_gpu_device_memory_used_bytes` | gauge | Used physical GPU framebuffer memory in bytes (passed through verbatim from `nvmlDeviceGetMemoryInfo_v2().Used`, matching `DCGM_FI_DEV_FB_USED` / `DCGM_FI_DEV_FB_USED_BYTES`; observed R595/R620 drivers report `Used + Free + Reserved == Total` in `Memory_v2`, while `Memory` v1 folds reserved memory into `Used`). |
 | `kubex_gpu_device_memory_free_bytes` | gauge | Free physical GPU framebuffer memory in bytes. |
 | `kubex_gpu_device_memory_reserved_bytes` | gauge | Driver/firmware reserved framebuffer memory in bytes (omitted when only `Memory` v1 is supported). |
 | `kubex_gpu_device_sm_utilization_percent_seconds_total` | counter | Accumulated GPU SM utilization percent-seconds (fast tier `1s`). |
@@ -118,12 +118,19 @@ Exported metrics:
 
 ### Device metrics behavior & fallback notes
 
-- **Architecture & MIG support (per-metric fallback):** NVML GPM profiling (`gr_engine_active`, `tensor_active`, `dram_active`) is supported on **Hopper and newer GPUs only** (`H100`, `H200`, `B100`, `B200`, `GB200`); pre-Hopper and Ada Lovelace GPUs (`V100`, `T4`, `A100`, `A10G`, `L4`, `L40S`) emit all standard NVML device metrics while omitting GPM counters. On MIG-enabled GPUs, physical hardware health metrics (`temperature`, `power`, `energy`, `clocks`, `row_remap`, `xid`, `kubex_gpu_device_info{mig_enabled="true"}`) are exported while parent-level utilization (and restricted parent memory) are omitted. Consumers should fall back to DCGM Exporter **per metric** where a series is absent.
-- **XID error alerting:** `kubex_gpu_device_xid_errors_total` is a lazy exporter-local counter (NVML only records events after registration and does not replay events across exporter restarts or `EventSet` rebuilds). On GPU bus-drop faults (e.g., XID 79), the XID counter series is retained for `1.5 * SCRAPE_INTERVAL` while dead hardware gauges expire immediately, and every XID event is logged. Because a lazy counter first appearing at `1` has no preceding `0` in classic text scrapes, use a first-appearance-safe alert rule:
+- **Architecture & MIG support (per-metric fallback):** NVML GPM profiling (`gr_engine_active`, `tensor_active`, `dram_active`) is supported on **Hopper and newer GPUs only** (`H100`, `H200`, `B100`, `B200`, `GB200`); pre-Hopper and Ada Lovelace GPUs (`V100`, `T4`, `A100`, `A10G`, `L4`, `L40S`) emit all standard NVML device metrics while omitting GPM counters. On MIG-enabled GPUs (`mig_enabled="true"`), physical hardware health metrics (`temperature`, `power`, `energy`, `clocks`, `row_remap`, `xid`, `kubex_gpu_device_info{mig_enabled="true"}`) are exported while parent-level utilization and GPM counters (plus restricted parent memory) are omitted, preserving accumulated totals internally across MIG toggles without publishing frozen parent series. Consumers should fall back to DCGM Exporter **per metric** where a physical-GPU series is absent (`GPU_I_ID=""`), and keep MIG slice queries (`GPU_I_ID!=""`) separate from whole-GPU physical fallback rules.
+- **XID error alerting & OpenMetrics negotiation:** `kubex_gpu_device_xid_errors_total` is a lazy exporter-local counter (NVML only records events after registration and does not replay events across exporter restarts or `EventSet` rebuilds). The HTTP `/metrics` endpoint negotiates OpenMetrics 1.0.0 (`kubex_gpu_device_xid_errors_created`) and Prometheus protobuf `CreatedTimestamp` when requested via `Accept`, in addition to classic Prometheus text `0.0.4`. On GPU bus-drop faults (e.g., XID 79 during device handle or UUID lookup), the XID counter series is retained for `1.5 * SCRAPE_INTERVAL` while dead capacity and hardware gauges expire immediately, and every XID event is logged. Because a lazy counter first appearing at `1` has no preceding `0` in classic text scrapes and a single-scrape bus-drop XID series expires after `1.5 * SCRAPE_INTERVAL`, configure XID alert rule evaluation at `<= SCRAPE_INTERVAL` or use `max_over_time` so single-scrape events remain visible across longer rule evaluation intervals:
 
 ```promql
-(kubex_gpu_device_xid_errors_total > 0 unless kubex_gpu_device_xid_errors_total offset 5m)
-  or increase(kubex_gpu_device_xid_errors_total[5m]) > 0
+(
+  max_over_time(kubex_gpu_device_xid_errors_total[5m]) > 0
+  unless max_over_time(kubex_gpu_device_xid_errors_total[5m] offset 5m) > 0
+)
+or
+(
+  max_over_time(kubex_gpu_device_xid_errors_total[5m])
+  > max_over_time(kubex_gpu_device_xid_errors_total[5m] offset 5m)
+)
 ```
 
 - **MPS & Confidential Compute per-client attribution:** Regular MPS client memory (`nvmlDeviceGetMPSComputeRunningProcesses_v3`), Hopper+ Confidential Compute protected memory (mode-aware `nvmlDeviceGetRunningProcessDetailList`, tolerating prohibited `GRAPHICS`/`MPS` modes in CC mode), and per-process utilization are attributed directly to client workload containers without summing `nvidia-cuda-mps-server` rollups or misattributing untracked client activity to a shared MPS server container. On NVIDIA drivers (verified on R620 / `620.85.02`) where NVML `GetProcessUtilization` reports MPS compute utilization under the `nvidia-cuda-mps-server` PID rather than individual `M+C` client PIDs, single-container intra-container MPS workloads receive their private daemon's utilization while shared multi-pod MPS deployments omit per-container SM/MEM utilization rather than misattributing shared daemon activity (`kubex_gpu_device_*` utilization and per-client `kubex_gpu_container_memory_bytes` remain exact).

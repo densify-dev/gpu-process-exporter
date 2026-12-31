@@ -1115,3 +1115,414 @@ func TestNvlinkTransientErrorRetryAndZeroActiveLinksOmission(t *testing.T) {
 		t.Fatal("PCIe GPU with 0 enabled NVLink lanes must omit nvlink_tx_bytes_total")
 	}
 }
+
+func TestMigModeTransitionOmitsParentUtilizationAndGpmAndResumesMonotonically(t *testing.T) {
+	cfg := &config.Config{
+		NodeName:                  testNodeNameNVML,
+		HostProcMountPoint:        t.TempDir(),
+		DriverPollInterval:        time.Second,
+		DeviceMetricsPollInterval: time.Second,
+		CollectDeviceMetrics:      true,
+		CollectGpmMetrics:         true,
+	}
+	now := time.Unix(1700000000, 0).UTC()
+	migMode := nvmlapi.DEVICE_MIG_DISABLE
+	dev := newBaseMockDevice("GPU-MIG-TOGGLE", "NVIDIA H100 80GB HBM3")
+	dev.GetMigModeFunc = func() (int, int, nvmlapi.Return) {
+		return migMode, migMode, nvmlapi.SUCCESS
+	}
+	// Simulate Mokka/parent handle where UtilizationRates and GPM would still return values even when MIG is enabled:
+	// the exporter MUST omit all parent utilization and GPM counters whenever mig_enabled="true"!
+	dev.GetSamplesFunc = func(nvmlapi.SamplingType, uint64) (nvmlapi.ValueType, []nvmlapi.Sample, nvmlapi.Return) {
+		return nvmlapi.VALUE_TYPE_UNSIGNED_INT, nil, nvmlapi.ERROR_NOT_SUPPORTED
+	}
+	dev.GetUtilizationRatesFunc = func() (nvmlapi.Utilization, nvmlapi.Return) {
+		return nvmlapi.Utilization{Gpu: 50, Memory: 25}, nvmlapi.SUCCESS
+	}
+	dev.GpmQueryDeviceSupportFunc = func() (nvmlapi.GpmSupport, nvmlapi.Return) {
+		return nvmlapi.GpmSupport{Version: 1, IsSupportedDevice: 1}, nvmlapi.SUCCESS
+	}
+	dev.GpmSampleGetFunc = func(nvmlapi.GpmSample) nvmlapi.Return { return nvmlapi.SUCCESS }
+
+	mc, gmp := newDeviceTestCollector(cfg)
+	mc.nowFn = func() time.Time { return now }
+	mc.gpmSampleAllocFn = func() (nvmlapi.GpmSample, nvmlapi.Return) {
+		return &nvmlmock.GpmSample{FreeFunc: func() nvmlapi.Return { return nvmlapi.SUCCESS }}, nvmlapi.SUCCESS
+	}
+	mc.gpmMetricsGetFn = func(m *nvmlapi.GpmMetricsGetType) nvmlapi.Return {
+		for i := uint32(0); i < m.NumMetrics; i++ {
+			m.Metrics[i].NvmlReturn = uint32(nvmlapi.SUCCESS)
+			m.Metrics[i].Value = 40
+		}
+		return nvmlapi.SUCCESS
+	}
+
+	run := func() {
+		mc.collect(
+			func() (int, nvmlapi.Return) { return 1, nvmlapi.SUCCESS },
+			func(int) (nvmlapi.Device, nvmlapi.Return) { return dev, nvmlapi.SUCCESS },
+		)
+	}
+
+	// Ticks 0 & 1 (MIG disabled): SM util accumulates 2*50 = 100, GPM tensor accumulates 1s * 40 = 40.
+	run()
+	now = now.Add(time.Second)
+	run()
+	families := gatherDeviceFamilies(t, gmp.DeviceCollector)
+	if got, ok := metricSingleValue(t, families, gpuprom.MetricDeviceSmUtilName); !ok || got != 100 {
+		t.Fatalf("pre-MIG SM util = %v (ok=%v), want 100", got, ok)
+	}
+	if got, ok := metricSingleValue(t, families, gpuprom.MetricDeviceTensorActiveName); !ok || math.Abs(got-40) > 1e-6 {
+		t.Fatalf("pre-MIG GPM tensor = %v (ok=%v), want 40", got, ok)
+	}
+
+	// Enable MIG: parent SM/MEM/ENC/DEC utilization and GPM counters must all be omitted so PromQL `or` falls back!
+	migMode = nvmlapi.DEVICE_MIG_ENABLE
+	now = now.Add(time.Second)
+	run()
+	now = now.Add(time.Second)
+	run()
+	families = gatherDeviceFamilies(t, gmp.DeviceCollector)
+	for _, omitted := range []string{
+		gpuprom.MetricDeviceSmUtilName,
+		gpuprom.MetricDeviceMemoryUtilName,
+		gpuprom.MetricDeviceEncUtilName,
+		gpuprom.MetricDeviceDecUtilName,
+		gpuprom.MetricDeviceGrEngineActiveName,
+		gpuprom.MetricDeviceTensorActiveName,
+		gpuprom.MetricDeviceDramActiveName,
+	} {
+		if _, ok := families[omitted]; ok {
+			t.Fatalf("metric %s must be omitted while mig_enabled=true", omitted)
+		}
+	}
+	// Physical health metrics (temperature) remain exported while MIG is enabled.
+	if got, ok := metricSingleValue(t, families, gpuprom.MetricDeviceTemperatureCelsiusName); !ok || got != 62.5 {
+		t.Fatalf("physical temperature while MIG enabled = %v (ok=%v), want 62.5", got, ok)
+	}
+
+	// Disable MIG again: preserved counters resume monotonically without resetting to 0!
+	migMode = nvmlapi.DEVICE_MIG_DISABLE
+	now = now.Add(time.Second)
+	run()
+	now = now.Add(time.Second)
+	run()
+	families = gatherDeviceFamilies(t, gmp.DeviceCollector)
+	if got, ok := metricSingleValue(t, families, gpuprom.MetricDeviceSmUtilName); !ok || got <= 100 {
+		t.Fatalf("post-MIG SM util = %v (ok=%v), want > 100 (monotonic resume)", got, ok)
+	}
+	if got, ok := metricSingleValue(t, families, gpuprom.MetricDeviceTensorActiveName); !ok || got <= 40 {
+		t.Fatalf("post-MIG GPM tensor = %v (ok=%v), want > 40 (monotonic resume)", got, ok)
+	}
+}
+
+func TestKnownCapacityBecomingRestrictedExpiresStaleTotalOnDeviceAndContainerPaths(t *testing.T) {
+	for _, collectDeviceMetrics := range []bool{true, false} {
+		name := "device_metrics_enabled"
+		if !collectDeviceMetrics {
+			name = "device_metrics_disabled"
+		}
+		t.Run(name, func(t *testing.T) {
+			const (
+				podUID = "abcdef01-2345-6789-abcd-ef0123456789"
+				cidK8s = "1111111111111111111111111111111111111111111111111111111111111111"
+				cidKai = "2222222222222222222222222222222222222222222222222222222222222222"
+				uuid   = "GPU-CAP-TRANSITION"
+			)
+			cfg := &config.Config{
+				NodeName:                  testNodeNameNVML,
+				HostProcMountPoint:        t.TempDir(),
+				DriverPollInterval:        time.Second,
+				DeviceMetricsPollInterval: time.Second,
+				CollectDeviceMetrics:      collectDeviceMetrics,
+			}
+			for pid, cid := range map[int]string{41: cidK8s, 42: cidKai} {
+				procDir := filepath.Join(cfg.HostProcMountPoint, strconv.Itoa(pid))
+				if err := os.Mkdir(procDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				cgroup := "0::/kubepods.slice/pod" + podUID + ".slice/cri-containerd-" + cid + ".scope\n"
+				if err := os.WriteFile(filepath.Join(procDir, "cgroup"), []byte(cgroup), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			memAvailable := true
+			dev := newBaseMockDevice(uuid, "NVIDIA H100 80GB HBM3")
+			dev.GetMemoryInfo_v2Func = func() (nvmlapi.Memory_v2, nvmlapi.Return) {
+				if !memAvailable {
+					return nvmlapi.Memory_v2{}, nvmlapi.ERROR_NO_PERMISSION
+				}
+				return nvmlapi.Memory_v2{
+					Total: 80 * 1024 * model.MiB,
+					Used:  8 * 1024 * model.MiB,
+					Free:  72 * 1024 * model.MiB,
+				}, nvmlapi.SUCCESS
+			}
+			dev.GetMemoryInfoFunc = func() (nvmlapi.Memory, nvmlapi.Return) {
+				return nvmlapi.Memory{}, nvmlapi.ERROR_NO_PERMISSION
+			}
+			dev.GetComputeRunningProcessesFunc = func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+				return []nvmlapi.ProcessInfo{
+					{Pid: 41, UsedGpuMemory: 512 * model.MiB},
+					{Pid: 42, UsedGpuMemory: 256 * model.MiB},
+				}, nvmlapi.SUCCESS
+			}
+
+			req, lim := int64(1), int64(1)
+			frac := 0.5
+			store := &kube.Store{}
+			setUnexportedField(store, "mapper", process.NewMapper(cfg))
+			setUnexportedField(store, "gpuContainers", map[types.UID]map[string]*model.GpuContainer{
+				podUID: {
+					cidK8s: {
+						GpuContainerKey: &model.GpuContainerKey{PodUid: podUID, ContainerId: cidK8s},
+						NodeName:        cfg.NodeName,
+						ContainerName:   "k8s-whole",
+						GpuRequest:      &req,
+						GpuLimit:        &lim,
+						DeviceLabels:    make(map[string]*model.DeviceModelFingerprint),
+					},
+					cidKai: {
+						GpuContainerKey:   &model.GpuContainerKey{PodUid: podUID, ContainerId: cidKai},
+						NodeName:          cfg.NodeName,
+						ContainerName:     "kai-frac",
+						GpuAllocationType: model.KaiScheduler,
+						GpuFraction:       &frac,
+						DeviceLabels:      make(map[string]*model.DeviceModelFingerprint),
+					},
+				},
+			})
+			mc, gmp := newDeviceTestCollector(cfg)
+			mc.store = store
+			run := func() {
+				mc.collect(
+					func() (int, nvmlapi.Return) { return 1, nvmlapi.SUCCESS },
+					func(int) (nvmlapi.Device, nvmlapi.Return) { return dev, nvmlapi.SUCCESS },
+				)
+			}
+
+			// Phase 1: known capacity (80 GiB) -> device & container totals + footprints present.
+			run()
+			families := gatherDeviceFamilies(t, gmp.DeviceCollector)
+			if got, ok := metricSingleValue(t, families, gpuprom.MetricDeviceMemoryTotalBytesName); !ok ||
+				got != 80*1024*model.MiB {
+				t.Fatalf("known device memory total = %v (ok=%v)", got, ok)
+			}
+			if got := len(gatherGaugeValues(t, gmp.MemoryTotalBytes)); got != 2 {
+				t.Fatalf("known container MemoryTotalBytes count = %d, want 2", got)
+			}
+			if got := len(gatherGaugeValues(t, gmp.MemoryFootprint)); got != 2 {
+				t.Fatalf("known container MemoryFootprint count = %d, want 2", got)
+			}
+
+			// Phase 2: capacity becomes unavailable (NO_PERMISSION) -> stale totals & footprints MUST clear,
+			// while whole-GPU Requests/Limits and raw MemoryBytes stay exported!
+			memAvailable = false
+			run()
+			families = gatherDeviceFamilies(t, gmp.DeviceCollector)
+			if _, ok := families[gpuprom.MetricDeviceMemoryTotalBytesName]; ok {
+				t.Fatal("stale device memory_total_bytes must be cleared when queryMemory returns NO_PERMISSION")
+			}
+			if got := gatherGaugeValues(t, gmp.MemoryTotalBytes); len(got) != 0 {
+				t.Fatalf("stale container MemoryTotalBytes = %v, want empty", got)
+			}
+			if got := gatherGaugeValues(t, gmp.MemoryFootprint); len(got) != 0 {
+				t.Fatalf("stale container MemoryFootprint = %v, want empty", got)
+			}
+			if got := gatherGaugeValues(t, gmp.Requests); len(got) == 0 {
+				t.Fatal("whole-GPU K8sResource Requests must remain exported while capacity is restricted")
+			}
+			if got := len(gatherGaugeValues(t, gmp.MemoryBytes)); got != 2 {
+				t.Fatalf("raw MemoryBytes series count while capacity is restricted = %d, want 2", got)
+			}
+
+			// Phase 3: capacity recovers -> device & container totals and footprints return!
+			memAvailable = true
+			run()
+			families = gatherDeviceFamilies(t, gmp.DeviceCollector)
+			if got, ok := metricSingleValue(t, families, gpuprom.MetricDeviceMemoryTotalBytesName); !ok ||
+				got != 80*1024*model.MiB {
+				t.Fatalf("recovered device memory total = %v (ok=%v)", got, ok)
+			}
+			if got := len(gatherGaugeValues(t, gmp.MemoryTotalBytes)); got != 2 {
+				t.Fatalf("recovered container MemoryTotalBytes count = %d, want 2", got)
+			}
+			if got := len(gatherGaugeValues(t, gmp.MemoryFootprint)); got != 2 {
+				t.Fatalf("recovered container MemoryFootprint count = %d, want 2", got)
+			}
+		})
+	}
+}
+
+func TestMixedSentinelAndValidDeviceSamplesConsumeUnavailableInterval(t *testing.T) {
+	cfg := &config.Config{
+		NodeName:                  testNodeNameNVML,
+		HostProcMountPoint:        t.TempDir(),
+		DriverPollInterval:        time.Second,
+		DeviceMetricsPollInterval: 5 * time.Second,
+		CollectDeviceMetrics:      true,
+	}
+	dev := newBaseMockDevice("GPU-MIXED-SAMPLES", "NVIDIA H100")
+	tick := 0
+	dev.GetSamplesFunc = func(
+		st nvmlapi.SamplingType,
+		since uint64,
+	) (nvmlapi.ValueType, []nvmlapi.Sample, nvmlapi.Return) {
+		if st != nvmlapi.GPU_UTILIZATION_SAMPLES {
+			return nvmlapi.VALUE_TYPE_UNSIGNED_INT, nil, nvmlapi.ERROR_NOT_FOUND
+		}
+		var batch []nvmlapi.Sample
+		switch tick {
+		case 0:
+			batch = []nvmlapi.Sample{
+				{TimeStamp: 500_000, SampleValue: encodeUint32(100)},
+				{TimeStamp: 1_000_000, SampleValue: encodeUint32(100)},
+			}
+		case 1:
+			// Unavailable sample at 1.5s followed by 100% sample at 2.0s:
+			// [1.0s, 1.5s] is unknown and MUST NOT be attributed to the 2.0s sample -> +50.0 (not +100.0)!
+			batch = []nvmlapi.Sample{
+				{TimeStamp: 1_500_000, SampleValue: encodeUint32(math.MaxUint32)},
+				{TimeStamp: 2_000_000, SampleValue: encodeUint32(100)},
+			}
+		case 2:
+			// Valid 100% at 2.5s followed by unavailable sentinel at 3.0s -> +50.0 and cursor advances to 3.0s!
+			batch = []nvmlapi.Sample{
+				{TimeStamp: 2_500_000, SampleValue: encodeUint32(100)},
+				{TimeStamp: 3_000_000, SampleValue: encodeUint32(math.MaxUint32)},
+			}
+		default:
+			// Valid 100% at 3.5s -> integrates [3.0s, 3.5s] = +50.0 (total 150.0)!
+			batch = []nvmlapi.Sample{
+				{TimeStamp: 3_500_000, SampleValue: encodeUint32(100)},
+			}
+		}
+		var out []nvmlapi.Sample
+		for _, s := range batch {
+			if s.TimeStamp > since {
+				out = append(out, s)
+			}
+		}
+		return nvmlapi.VALUE_TYPE_UNSIGNED_INT, out, nvmlapi.SUCCESS
+	}
+
+	mc, gmp := newDeviceTestCollector(cfg)
+	run := func() {
+		mc.collect(
+			func() (int, nvmlapi.Return) { return 1, nvmlapi.SUCCESS },
+			func(int) (nvmlapi.Device, nvmlapi.Return) { return dev, nvmlapi.SUCCESS },
+		)
+		tick++
+	}
+
+	run() // tick 0: prime at 1.0s
+	run() // tick 1: [1.5s sentinel, 2.0s 100%] -> 50.0
+	families := gatherDeviceFamilies(t, gmp.DeviceCollector)
+	if got, ok := metricSingleValue(t, families, gpuprom.MetricDeviceSmUtilName); !ok || math.Abs(got-50.0) > 1e-6 {
+		t.Fatalf("SM util after [1.5s sentinel, 2.0s 100%%] = %v (ok=%v), want 50.0", got, ok)
+	}
+
+	run() // tick 2: [2.5s 100%, 3.0s sentinel] -> 100.0
+	run() // tick 3: [3.5s 100%] -> 150.0
+	families = gatherDeviceFamilies(t, gmp.DeviceCollector)
+	if got, ok := metricSingleValue(t, families, gpuprom.MetricDeviceSmUtilName); !ok || math.Abs(got-150.0) > 1e-6 {
+		t.Fatalf("SM util after trailing sentinel + next valid sample = %v (ok=%v), want 150.0", got, ok)
+	}
+}
+
+func TestNvlinkPerLinkPartialTopologyTransientErrorRetriesUntilComplete(t *testing.T) {
+	cfg := &config.Config{
+		NodeName:                  testNodeNameNVML,
+		HostProcMountPoint:        t.TempDir(),
+		DriverPollInterval:        time.Second,
+		DeviceMetricsPollInterval: time.Second,
+		CollectDeviceMetrics:      true,
+	}
+	link1TransientErr := true
+	dev := newBaseMockDevice("GPU-BW-PARTIAL", "NVIDIA B200")
+	dev.GetNvLinkStateFunc = func(link int) (nvmlapi.EnableState, nvmlapi.Return) {
+		if link == 0 {
+			return nvmlapi.FEATURE_ENABLED, nvmlapi.SUCCESS
+		}
+		if link == 1 {
+			if link1TransientErr {
+				return nvmlapi.FEATURE_DISABLED, nvmlapi.ERROR_UNKNOWN
+			}
+			return nvmlapi.FEATURE_ENABLED, nvmlapi.SUCCESS
+		}
+		return nvmlapi.FEATURE_DISABLED, nvmlapi.ERROR_INVALID_ARGUMENT
+	}
+	dev.GetFieldValuesFunc = func(values []nvmlapi.FieldValue) nvmlapi.Return {
+		for i := range values {
+			values[i].NvmlReturn = uint32(nvmlapi.ERROR_NOT_SUPPORTED)
+			switch values[i].FieldId {
+			case nvmlapi.FI_DEV_NVLINK_COUNT_XMIT_BYTES:
+				values[i].NvmlReturn = uint32(nvmlapi.SUCCESS)
+				values[i].ValueType = uint32(nvmlapi.VALUE_TYPE_UNSIGNED_LONG_LONG)
+				values[i].Value = encodeUint64(1000 * uint64(values[i].ScopeId+1))
+			case nvmlapi.FI_DEV_NVLINK_COUNT_RCV_BYTES:
+				values[i].NvmlReturn = uint32(nvmlapi.SUCCESS)
+				values[i].ValueType = uint32(nvmlapi.VALUE_TYPE_UNSIGNED_LONG_LONG)
+				values[i].Value = encodeUint64(2000 * uint64(values[i].ScopeId+1))
+			}
+		}
+		return nvmlapi.SUCCESS
+	}
+	dev.GetTemperatureFunc = func(nvmlapi.TemperatureSensors) (uint32, nvmlapi.Return) {
+		return 0, nvmlapi.ERROR_NOT_SUPPORTED
+	}
+	dev.GetPowerUsageFunc = func() (uint32, nvmlapi.Return) { return 0, nvmlapi.ERROR_NOT_SUPPORTED }
+	dev.GetTotalEnergyConsumptionFunc = func() (uint64, nvmlapi.Return) { return 0, nvmlapi.ERROR_NOT_SUPPORTED }
+
+	mc, gmp := newDeviceTestCollector(cfg)
+	run := func() {
+		mc.collect(
+			func() (int, nvmlapi.Return) { return 1, nvmlapi.SUCCESS },
+			func(int) (nvmlapi.Device, nvmlapi.Return) { return dev, nvmlapi.SUCCESS },
+		)
+	}
+
+	// Tick 0: link 0 succeeded while link 1 returned ERROR_UNKNOWN -> must NOT lock [0] as complete!
+	run()
+	families := gatherDeviceFamilies(t, gmp.DeviceCollector)
+	if _, ok := families[gpuprom.MetricDeviceNvlinkTxBytesTotalName]; ok {
+		t.Fatal("partial NVLink topology must not lock single lane and emit partial 1000 sum")
+	}
+
+	// Tick 1: link 1 recovers -> probe retries and commits full [0, 1] active set (1000 + 2000 = 3000)!
+	link1TransientErr = false
+	run()
+	families = gatherDeviceFamilies(t, gmp.DeviceCollector)
+	if got, ok := metricSingleValue(t, families, gpuprom.MetricDeviceNvlinkTxBytesTotalName); !ok || got != 3000 {
+		t.Fatalf("NVLink TX after full topology recovery = %v (ok=%v), want 3000", got, ok)
+	}
+	if got, ok := metricSingleValue(t, families, gpuprom.MetricDeviceNvlinkRxBytesTotalName); !ok || got != 6000 {
+		t.Fatalf("NVLink RX after full topology recovery = %v (ok=%v), want 6000", got, ok)
+	}
+}
+
+func TestSlowPollTicksRoundsUpToDriverTickGrid(t *testing.T) {
+	cases := []struct {
+		driver time.Duration
+		device time.Duration
+		want   uint64
+	}{
+		{time.Second, 5 * time.Second, 5},
+		{2 * time.Second, 7 * time.Second, 4}, // 8s effective (>= 7s, never 6s!)
+		{2 * time.Second, 5 * time.Second, 3}, // 6s effective (>= 5s, never 4s!)
+		{2 * time.Second, 6 * time.Second, 3}, // exact multiple -> 6s
+		{2 * time.Second, 2 * time.Second, 1},
+	}
+	for _, tc := range cases {
+		mc := &MetricsCollector{
+			cfg: &config.Config{
+				DriverPollInterval:        tc.driver,
+				DeviceMetricsPollInterval: tc.device,
+			},
+		}
+		if got := mc.slowPollTicks(); got != tc.want {
+			t.Fatalf("slowPollTicks(driver=%v, device=%v) = %d, want %d", tc.driver, tc.device, got, tc.want)
+		}
+	}
+}

@@ -74,7 +74,7 @@ func (mc *MetricsCollector) collectDeviceGpm(
 	state *deviceState,
 	snap *deviceSlowTelemetry,
 ) (pcieTxFromGpm, pcieRxFromGpm bool) {
-	if !mc.collectGpmMetricsEnabled() || state.invalidated {
+	if !mc.collectGpmMetricsEnabled() || state == nil || state.invalidated || state.info.MigEnabled {
 		return false, false
 	}
 

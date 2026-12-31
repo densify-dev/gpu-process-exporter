@@ -177,23 +177,44 @@ func TestGpuContainerCalculateErrors(t *testing.T) {
 	}
 }
 
-func TestGetCalculatedValuesCachesFirstResult(t *testing.T) {
+func TestGetCalculatedValuesCachesUnchangedAndRefreshesOnSameUuidCapacityTransitions(t *testing.T) {
 	fraction := 0.5
 	gc := &GpuContainer{GpuFraction: &fraction}
 
-	first := gc.GetCalculatedValues(&DeviceInfo{TotalMemory: 8 * MiB})
+	first := gc.GetCalculatedValues(&DeviceInfo{Uuid: testGpuUUID, TotalMemory: 8 * MiB})
 	if first == nil {
 		t.Fatal("first GetCalculatedValues() = nil, want value")
 	}
-	second := gc.GetCalculatedValues(&DeviceInfo{TotalMemory: 16 * MiB})
-	if second == nil {
-		t.Fatal("second GetCalculatedValues() = nil, want cached value")
+	// Identical (Uuid, TotalMemory) returns the cached pointer without recalculation.
+	second := gc.GetCalculatedValues(&DeviceInfo{Uuid: testGpuUUID, TotalMemory: 8 * MiB})
+	if second != first {
+		t.Fatal("GetCalculatedValues() did not return cached pointer when capacity was unchanged")
 	}
-	if first != second {
-		t.Fatal("GetCalculatedValues() did not return cached pointer")
+
+	// Same UUID transitioning known (8 MiB) -> unavailable (0) -> recovered (16 MiB) must refresh.
+	if unavailable := gc.GetCalculatedValues(&DeviceInfo{Uuid: testGpuUUID, TotalMemory: 0}); unavailable != nil {
+		t.Fatalf("KAI GetCalculatedValues() after capacity became 0 = %+v, want nil", unavailable)
 	}
-	if second.TotalMemory != float64(4*MiB) {
-		t.Fatalf("cached TotalMemory = %v, want %d", second.TotalMemory, 4*MiB)
+	recovered := gc.GetCalculatedValues(&DeviceInfo{Uuid: testGpuUUID, TotalMemory: 16 * MiB})
+	if recovered == nil || recovered.TotalMemory != float64(8*MiB) {
+		t.Fatalf("KAI GetCalculatedValues() after capacity change to 16 MiB = %+v, want TotalMemory=%d", recovered, 8*MiB)
+	}
+
+	// Whole-GPU K8sResource preserves Requests/Limits across known -> unavailable -> recovered while clearing TotalMemory.
+	req, lim := int64(1), int64(2)
+	k8sCtr := &GpuContainer{GpuRequest: &req, GpuLimit: &lim}
+	if known := k8sCtr.GetCalculatedValues(&DeviceInfo{Uuid: testGpuUUID, TotalMemory: 8 * MiB}); known == nil ||
+		known.TotalMemory != float64(8*MiB) {
+		t.Fatalf("K8sResource known = %+v, want TotalMemory=%d", known, 8*MiB)
+	}
+	restricted := k8sCtr.GetCalculatedValues(&DeviceInfo{Uuid: testGpuUUID, TotalMemory: 0})
+	if restricted == nil || restricted.Requests != 1 || restricted.Limits != 2 || restricted.TotalMemory != 0 {
+		t.Fatalf("K8sResource restricted after known = %+v, want {1 2 0}", restricted)
+	}
+	k8sRecovered := k8sCtr.GetCalculatedValues(&DeviceInfo{Uuid: testGpuUUID, TotalMemory: 16 * MiB})
+	if k8sRecovered == nil || k8sRecovered.Requests != 1 || k8sRecovered.Limits != 2 ||
+		k8sRecovered.TotalMemory != float64(16*MiB) {
+		t.Fatalf("K8sResource recovered = %+v, want {1 2 %d}", k8sRecovered, 16*MiB)
 	}
 }
 

@@ -93,26 +93,27 @@ type LabelFingerprint struct {
 
 type GpuContainer struct {
 	*GpuContainerKey
-	NodeName              string
-	Namespace             string
-	PodName               string
-	ContainerName         string
-	GpuAllocationType     GpuAllocationType
-	GpuUuid               string
-	GpuRequest            *int64
-	GpuLimit              *int64
-	GpuFraction           *float64
-	GpuFractionLimit      *float64
-	GpuMemory             *uint64
-	GpuMemoryRequestBytes *uint64
-	GpuMemoryLimitBytes   *uint64
-	GPUNumDevices         *uint64
-	FinishedAt            time.Time
-	CleanupFrom           time.Time
-	calculatedValuesMu    sync.Mutex
-	calculatedValuesByGpu map[string]*CalculatedValues
-	calcErrLogged         bool
-	DeviceLabels          map[string]*DeviceModelFingerprint
+	NodeName                string
+	Namespace               string
+	PodName                 string
+	ContainerName           string
+	GpuAllocationType       GpuAllocationType
+	GpuUuid                 string
+	GpuRequest              *int64
+	GpuLimit                *int64
+	GpuFraction             *float64
+	GpuFractionLimit        *float64
+	GpuMemory               *uint64
+	GpuMemoryRequestBytes   *uint64
+	GpuMemoryLimitBytes     *uint64
+	GPUNumDevices           *uint64
+	FinishedAt              time.Time
+	CleanupFrom             time.Time
+	calculatedValuesMu      sync.Mutex
+	calculatedValuesByGpu   map[string]*CalculatedValues
+	calculatedCapacityByGpu map[string]uint64
+	calcErrLogged           bool
+	DeviceLabels            map[string]*DeviceModelFingerprint
 }
 
 func (gc *GpuContainer) GetCalculatedValues(devInfo *DeviceInfo) *CalculatedValues {
@@ -120,13 +121,23 @@ func (gc *GpuContainer) GetCalculatedValues(devInfo *DeviceInfo) *CalculatedValu
 		return nil
 	}
 	var gpuKey string
+	var devTotal uint64
 	if devInfo != nil {
 		gpuKey = devInfo.Uuid
+		devTotal = devInfo.TotalMemory
 	}
 	gc.calculatedValuesMu.Lock()
 	defer gc.calculatedValuesMu.Unlock()
-	cached := gc.calculatedValuesByGpu[gpuKey]
-	if cached == nil || (cached.TotalMemory == 0 && devInfo != nil && devInfo.TotalMemory > 0) {
+	cached, hasCached := gc.calculatedValuesByGpu[gpuKey]
+	prevTotal, hasCap := gc.calculatedCapacityByGpu[gpuKey]
+	if !hasCap || prevTotal != devTotal || (!hasCached && devInfo != nil && (gc.GpuRequest != nil || gc.GpuLimit != nil)) {
+		if gc.calculatedValuesByGpu != nil {
+			delete(gc.calculatedValuesByGpu, gpuKey)
+		}
+		if gc.calculatedCapacityByGpu == nil {
+			gc.calculatedCapacityByGpu = make(map[string]uint64, 2)
+		}
+		gc.calculatedCapacityByGpu[gpuKey] = devTotal
 		gcc := &gpuContainerCalculator{
 			gc:      gc,
 			devInfo: devInfo,
@@ -145,6 +156,7 @@ func (gc *GpuContainer) ResetCalculatedValues() {
 	gc.calculatedValuesMu.Lock()
 	defer gc.calculatedValuesMu.Unlock()
 	gc.calculatedValuesByGpu = nil
+	gc.calculatedCapacityByGpu = nil
 	gc.calcErrLogged = false
 }
 
@@ -320,12 +332,24 @@ type GpuContainerMetrics struct {
 	ProtectedMemorySampled    bool
 	ProtectedMemoryIncomplete bool
 	SmUtil                    float64
+	SmUtilKnown               bool
+	SmUtilInvalid             bool
 	EncUtil                   float64
+	EncUtilKnown              bool
+	EncUtilInvalid            bool
 	DecUtil                   float64
+	DecUtilKnown              bool
+	DecUtilInvalid            bool
 	MemUtil                   float64
+	MemUtilKnown              bool
+	MemUtilInvalid            bool
 	UtilSampled               bool
 	OfaUtil                   float64
+	OfaUtilKnown              bool
+	OfaUtilInvalid            bool
 	JpgUtil                   float64
+	JpgUtilKnown              bool
+	JpgUtilInvalid            bool
 	ExtUtilSampled            bool
 	AccountingSampled         bool
 	AccountingGpuUtil         uint32

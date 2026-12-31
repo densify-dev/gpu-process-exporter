@@ -11,10 +11,38 @@ import (
 	"github.com/densify-dev/gpu-process-exporter/pkg/process"
 )
 
+const nvmlCcSystemFeatureDisabled = uint32(0)
+
 type processMemoryScan struct {
 	nonMpsByPid map[uint32]uint64
 	mpsByPid    map[uint32]uint64
 	complete    bool
+}
+
+func (mc *MetricsCollector) isConfComputeDisabled() bool {
+	if mc == nil {
+		return false
+	}
+	if mc.ccStateProbed {
+		return mc.ccDisabled
+	}
+	var ccState nvml.ConfComputeSystemState
+	ret := nvml.ERROR_FUNCTION_NOT_FOUND
+	if mc.systemConfComputeStateFn != nil {
+		ccState, ret = mc.systemConfComputeStateFn()
+	} else if mc.bridge != nil {
+		ccState, ret = mc.bridge.GetSystemConfComputeState()
+	}
+	if ret == nvml.SUCCESS {
+		mc.ccStateProbed = true
+		mc.ccDisabled = ccState.CcFeature == nvmlCcSystemFeatureDisabled
+		return mc.ccDisabled
+	}
+	if isPermanentUnsupported(ret) {
+		mc.ccStateProbed = true
+		mc.ccDisabled = false
+	}
+	return false
 }
 
 func (s *processMemoryScan) hasMpsClients() bool {
@@ -93,6 +121,9 @@ func (mc *MetricsCollector) scanProtectedProcessMemoryWithState(
 	scan := processMemoryScan{
 		nonMpsByPid: make(map[uint32]uint64),
 		mpsByPid:    make(map[uint32]uint64),
+	}
+	if mc.isConfComputeDisabled() {
+		return scan
 	}
 
 	if mc.bridge != nil && !mc.bridgeDetailUnsupported {

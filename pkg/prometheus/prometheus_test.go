@@ -466,6 +466,7 @@ func testCounterVec(name string, labels []string) *clientprom.CounterVec {
 func TestNewGpuMetricsProviderAndListenAndServeLifecycle(t *testing.T) {
 	RegisterBuildInfo()
 	gmp := NewGpuMetricsProvider()
+	createdAt := time.Unix(1700000000, 0).UTC()
 	gmp.DeviceCollector.Update(&DeviceSnapshot{
 		Devices: []DeviceTelemetry{
 			{
@@ -473,6 +474,9 @@ func TestNewGpuMetricsProviderAndListenAndServeLifecycle(t *testing.T) {
 				GpuUuid:          testGpuUUIDPrometheus,
 				GpuModel:         testModelNamePrometheus,
 				MemoryTotalBytes: ValidFloat64(16 * 1024 * 1024 * 1024),
+				XidErrors: []XidErrorCount{
+					{Xid: "79", Count: 1, CreatedTimestamp: createdAt},
+				},
 			},
 		},
 	})
@@ -514,6 +518,31 @@ func TestNewGpuMetricsProviderAndListenAndServeLifecycle(t *testing.T) {
 	if !strings.Contains(body, MetricDeviceMemoryTotalBytesName) ||
 		!strings.Contains(body, "kubex_gpu_process_exporter_build_info") {
 		t.Fatalf("scraped /metrics missing expected series; len=%d", len(body))
+	}
+
+	// Verify OpenMetrics 1.0.0 content negotiation emits _created lines for XID counters.
+	omReq, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatalf("NewRequest OpenMetrics: %v", err)
+	}
+	omReq.Header.Set("Accept", "application/openmetrics-text;version=1.0.0;escaping=allow-utf-8,*/*;q=0.1")
+	omResp, err := http.DefaultClient.Do(omReq)
+	if err != nil {
+		t.Fatalf("OpenMetrics scrape failed: %v", err)
+	}
+	omRaw, err := io.ReadAll(omResp.Body)
+	_ = omResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read OpenMetrics body: %v", err)
+	}
+	omContentType := omResp.Header.Get("Content-Type")
+	if !strings.HasPrefix(omContentType, "application/openmetrics-text") {
+		t.Fatalf("OpenMetrics Content-Type = %q, want application/openmetrics-text...", omContentType)
+	}
+	omBody := string(omRaw)
+	if !strings.Contains(omBody, "kubex_gpu_device_xid_errors_created{") ||
+		!strings.Contains(omBody, "# EOF") {
+		t.Fatalf("OpenMetrics body missing _created or # EOF:\n%s", omBody)
 	}
 
 	cancel()

@@ -30,6 +30,7 @@ type sharedGpuSamples struct {
 	valType    nvml.ValueType
 	samples    []nvml.Sample
 	ret        nvml.Return
+	regressed  bool
 }
 
 type unifiedProcessUtilResult struct {
@@ -341,6 +342,20 @@ func (mc *MetricsCollector) tryUnifiedBracketAttempt(
 	if beforeRet != nvml.SUCCESS && beforeRet != nvml.ERROR_NOT_FOUND {
 		return true, false
 	}
+	if querySince > 0 && beforeRet == nvml.ERROR_NOT_FOUND {
+		if mc.recoverBracketTimestampRegression(
+			device,
+			state,
+			querySince,
+			procCursor,
+			*procActive,
+			extCursor,
+			*extActive,
+			out,
+		) {
+			return true, false
+		}
+	}
 
 	beforeAllTs, beforeRawMax := extractSortedSampleTimestamps(beforeSamples, querySince)
 
@@ -420,6 +435,50 @@ func (mc *MetricsCollector) tryUnifiedBracketAttempt(
 		out.extSampled = true
 	}
 	return true, false
+}
+
+func (mc *MetricsCollector) recoverBracketTimestampRegression(
+	device nvml.Device,
+	state *deviceState,
+	querySince uint64,
+	procCursor *processUtilCursor,
+	procActive bool,
+	extCursor *processUtilCursor,
+	extActive bool,
+	out *unifiedProcessUtilResult,
+) bool {
+	_, probeSamples, probeRet := device.GetSamples(nvml.GPU_UTILIZATION_SAMPLES, 0)
+	if probeRet != nvml.SUCCESS {
+		return false
+	}
+	_, rawMax0 := extractSortedSampleTimestamps(probeSamples, 0)
+	if rawMax0 == 0 || rawMax0 >= querySince {
+		return false
+	}
+	if procActive && procCursor.lastSeenTs > rawMax0 {
+		procCursor.lastSeenTs = rawMax0
+		procCursor.periodSec = 0
+		procCursor.sawIdleNotFound = false
+		out.procSampled = true
+	}
+	if extActive && extCursor.lastSeenTs > rawMax0 {
+		extCursor.lastSeenTs = rawMax0
+		extCursor.periodSec = 0
+		extCursor.sawIdleNotFound = false
+		out.extSampled = true
+	}
+	if state != nil && state.smUtil.lastSeenTs > rawMax0 {
+		state.smUtil.lastSeenTs = rawMax0
+		state.smUtil.samplePeriodSec = 0
+		state.smUtil.sawGap = false
+	}
+	out.sharedSm = sharedGpuSamples{
+		available:  true,
+		querySince: rawMax0,
+		ret:        nvml.ERROR_NOT_FOUND,
+		regressed:  true,
+	}
+	return true
 }
 
 func (mc *MetricsCollector) readBracketInnerProcessUtil(
@@ -545,6 +604,25 @@ func readUnbracketedProcessUtilFallback[U Utilization](
 		return nil, 0, false
 	}
 	if procRet == nvml.ERROR_NOT_FOUND {
+		if since > 0 {
+			if probeRecs, probeRet := readFn(0); probeRet == nvml.SUCCESS {
+				var rawMax0 uint64
+				for _, u := range probeRecs {
+					if getUtilizationPid(u) == 0 {
+						continue
+					}
+					if ts := getUtilizationTimestamp(u); ts > rawMax0 {
+						rawMax0 = ts
+					}
+				}
+				if rawMax0 > 0 && rawMax0 < since {
+					cursor.lastSeenTs = rawMax0
+					cursor.periodSec = 0
+					cursor.sawIdleNotFound = false
+					return nil, 0, true
+				}
+			}
+		}
 		cursor.sawIdleNotFound = true
 		return nil, 0, true
 	}
@@ -621,6 +699,7 @@ func shouldSkipMpsServerUtilization[U Utilization](
 	mc *MetricsCollector,
 	res resolvedPid,
 	soleMpsOwner *model.GpuContainerKey,
+	mpsClientPids map[uint32]uint64,
 	recordsByPid map[uint32]U,
 	pidCache map[uint32]resolvedPid,
 ) bool {
@@ -631,9 +710,13 @@ func shouldSkipMpsServerUtilization[U Utilization](
 	if soleMpsOwner == nil || res.gck == nil || *res.gck != *soleMpsOwner {
 		return true
 	}
-	// Single-container intra-container MPS: skip daemon record whenever any client PID in the
-	// same container also has a utilization record (preventing 200% double-counting).
+	// Single-container intra-container MPS: skip daemon record only when an actual MPS client PID
+	// in the same container also has an overlapping utilization record (preventing 200% double-counting
+	// without erasing daemon utilization alongside unrelated regular CUDA processes).
 	for otherPid := range recordsByPid {
+		if _, isMpsClient := mpsClientPids[otherPid]; !isMpsClient {
+			continue
+		}
 		other := mc.resolvePidCached(otherPid, pidCache)
 		if other.ok && other.gck != nil && *other.gck == *res.gck &&
 			other.identity != process.ProcessIdentityMpsServer {
@@ -653,6 +736,7 @@ func (mc *MetricsCollector) applyProcessUtilizationRecords(
 	accountingStatsKnown map[uint32]bool,
 	pidCache map[uint32]resolvedPid,
 	soleMpsOwner *model.GpuContainerKey,
+	mpsClientPids map[uint32]uint64,
 	samplesByPid map[uint32]nvml.ProcessUtilizationSample,
 	weight float64,
 ) {
@@ -662,21 +746,33 @@ func (mc *MetricsCollector) applyProcessUtilizationRecords(
 	for pid, sample := range samplesByPid {
 		res := mc.resolvePidCached(pid, pidCache)
 		if !res.ok || res.gck == nil ||
-			shouldSkipMpsServerUtilization(mc, res, soleMpsOwner, samplesByPid, pidCache) {
+			shouldSkipMpsServerUtilization(mc, res, soleMpsOwner, mpsClientPids, samplesByPid, pidCache) {
 			continue
 		}
 		gpuMetrics := mc.getOrCreateGpuMetricsForKey(currentMetrics, uuid, res.gck)
 		if v, valid := validProcessUtilPercent(sample.SmUtil); valid {
 			gpuMetrics.SmUtil += v * weight
+			gpuMetrics.SmUtilKnown = true
+		} else {
+			gpuMetrics.SmUtilInvalid = true
 		}
 		if v, valid := validProcessUtilPercent(sample.MemUtil); valid {
 			gpuMetrics.MemUtil += v * weight
+			gpuMetrics.MemUtilKnown = true
+		} else {
+			gpuMetrics.MemUtilInvalid = true
 		}
 		if v, valid := validProcessUtilPercent(sample.EncUtil); valid {
 			gpuMetrics.EncUtil += v * weight
+			gpuMetrics.EncUtilKnown = true
+		} else {
+			gpuMetrics.EncUtilInvalid = true
 		}
 		if v, valid := validProcessUtilPercent(sample.DecUtil); valid {
 			gpuMetrics.DecUtil += v * weight
+			gpuMetrics.DecUtilKnown = true
+		} else {
+			gpuMetrics.DecUtilInvalid = true
 		}
 		if !enrichedPids[pid] {
 			mc.enrichGpuMetrics(gpuMetrics, info, device, pid, accountingStatsMap, accountingStatsKnown)
@@ -695,6 +791,7 @@ func (mc *MetricsCollector) applyExtendedUtilizationRecords(
 	accountingStatsKnown map[uint32]bool,
 	pidCache map[uint32]resolvedPid,
 	soleMpsOwner *model.GpuContainerKey,
+	mpsClientPids map[uint32]uint64,
 	infosByPid map[uint32]nvml.ProcessUtilizationInfo_v1,
 	weight float64,
 ) {
@@ -704,15 +801,21 @@ func (mc *MetricsCollector) applyExtendedUtilizationRecords(
 	for pid, utilInfo := range infosByPid {
 		res := mc.resolvePidCached(pid, pidCache)
 		if !res.ok || res.gck == nil ||
-			shouldSkipMpsServerUtilization(mc, res, soleMpsOwner, infosByPid, pidCache) {
+			shouldSkipMpsServerUtilization(mc, res, soleMpsOwner, mpsClientPids, infosByPid, pidCache) {
 			continue
 		}
 		gpuMetrics := mc.getOrCreateGpuMetricsForKey(currentMetrics, uuid, res.gck)
 		if v, valid := validProcessUtilPercent(utilInfo.OfaUtil); valid {
 			gpuMetrics.OfaUtil += v * weight
+			gpuMetrics.OfaUtilKnown = true
+		} else {
+			gpuMetrics.OfaUtilInvalid = true
 		}
 		if v, valid := validProcessUtilPercent(utilInfo.JpgUtil); valid {
 			gpuMetrics.JpgUtil += v * weight
+			gpuMetrics.JpgUtilKnown = true
+		} else {
+			gpuMetrics.JpgUtilInvalid = true
 		}
 		if !enrichedPids[pid] {
 			mc.enrichGpuMetrics(gpuMetrics, info, device, pid, accountingStatsMap, accountingStatsKnown)

@@ -57,6 +57,16 @@ func TestCgoBridgeAbiLayoutsAndVersionsMatchGoNvml(t *testing.T) {
 		layout.processDetailListOffsetArray != unsafe.Offsetof(detailList.ProcArray) {
 		t.Fatalf("ProcessDetailList field offsets mismatch: %+v", layout)
 	}
+
+	var ccState nvml.ConfComputeSystemState
+	if layout.confComputeStateSize != unsafe.Sizeof(ccState) {
+		t.Fatalf("ConfComputeSystemState size = %d, want %d", layout.confComputeStateSize, unsafe.Sizeof(ccState))
+	}
+	if layout.confComputeStateOffsetEnv != unsafe.Offsetof(ccState.Environment) ||
+		layout.confComputeStateOffsetFeature != unsafe.Offsetof(ccState.CcFeature) ||
+		layout.confComputeStateOffsetDevTools != unsafe.Offsetof(ccState.DevToolsMode) {
+		t.Fatalf("ConfComputeSystemState field offsets mismatch: %+v", layout)
+	}
 }
 
 func TestCgoBridgeCompiledMockSharedLibrary(t *testing.T) {
@@ -122,16 +132,45 @@ typedef struct {
 	nvmlProcessDetail_v1_t *procArray;
 } nvmlProcessDetailList_v1_t;
 
+typedef struct {
+	uint32_t environment;
+	uint32_t ccFeature;
+	uint32_t devToolsMode;
+} nvmlConfComputeSystemState_t;
+
 static int fake_device_sentinel = 42;
+static int inline_boundary_device = 43;
+static int heap_spill_device = 44;
 static int util_resize_triggered = 0;
 static int ext_resize_triggered = 0;
 
-nvmlReturn_t nvmlDeviceGetHandleByUUID(const char *uuid, nvmlDevice_t *device) {
-	if (uuid == NULL || strcmp(uuid, "GPU-MOCK-UUID") != 0) {
+nvmlReturn_t nvmlSystemGetConfComputeState(nvmlConfComputeSystemState_t *state) {
+	if (state == NULL) {
 		return NVML_ERROR_INVALID_ARGUMENT;
 	}
-	*device = &fake_device_sentinel;
+	state->environment = 2U;
+	state->ccFeature = 1U;
+	state->devToolsMode = 0U;
 	return NVML_SUCCESS;
+}
+
+nvmlReturn_t nvmlDeviceGetHandleByUUID(const char *uuid, nvmlDevice_t *device) {
+	if (uuid == NULL) {
+		return NVML_ERROR_INVALID_ARGUMENT;
+	}
+	if (strcmp(uuid, "GPU-MOCK-UUID") == 0) {
+		*device = &fake_device_sentinel;
+		return NVML_SUCCESS;
+	}
+	if (strcmp(uuid, "GPU-INLINE-24") == 0) {
+		*device = &inline_boundary_device;
+		return NVML_SUCCESS;
+	}
+	if (strcmp(uuid, "GPU-HEAP-40") == 0) {
+		*device = &heap_spill_device;
+		return NVML_SUCCESS;
+	}
+	return NVML_ERROR_INVALID_ARGUMENT;
 }
 
 nvmlReturn_t nvmlDeviceGetProcessUtilization(
@@ -140,21 +179,38 @@ nvmlReturn_t nvmlDeviceGetProcessUtilization(
 	uint32_t *processSamplesCount,
 	uint64_t lastSeenTimeStamp
 ) {
-	if (device != &fake_device_sentinel || processSamplesCount == NULL) {
+	if (processSamplesCount == NULL) {
+		return NVML_ERROR_INVALID_ARGUMENT;
+	}
+	if (device == &inline_boundary_device || device == &heap_spill_device) {
+		uint32_t n = (device == &inline_boundary_device) ? 24U : 40U;
+		if (utilization == NULL || *processSamplesCount < n) {
+			*processSamplesCount = n;
+			return NVML_ERROR_INSUFFICIENT_SIZE;
+		}
+		for (uint32_t i = 0; i < n; i++) {
+			utilization[i].pid = 1000U + i;
+			utilization[i].timeStamp = lastSeenTimeStamp + 1000000ULL;
+			utilization[i].smUtil = 50U;
+		}
+		*processSamplesCount = n;
+		return NVML_SUCCESS;
+	}
+	if (device != &fake_device_sentinel) {
 		return NVML_ERROR_INVALID_ARGUMENT;
 	}
 	if (utilization == NULL) {
 		*processSamplesCount = 1;
 		return NVML_ERROR_INSUFFICIENT_SIZE;
 	}
-	// Simulate a mid-read growth forcing the single bounded resize retry.
+	// Simulate a mid-read growth forcing the single bounded resize retry beyond inline capacity.
 	if (!util_resize_triggered) {
 		util_resize_triggered = 1;
-		*processSamplesCount = 20;
+		*processSamplesCount = 36;
 		return NVML_ERROR_INSUFFICIENT_SIZE;
 	}
-	if (*processSamplesCount < 20) {
-		*processSamplesCount = 20;
+	if (*processSamplesCount < 36) {
+		*processSamplesCount = 36;
 		return NVML_ERROR_INSUFFICIENT_SIZE;
 	}
 	utilization[0].pid = 101;
@@ -172,7 +228,24 @@ nvmlReturn_t nvmlDeviceGetProcessesUtilizationInfo(
 	nvmlProcessesUtilizationInfo_v1_t *info
 ) {
 	uint32_t expected_ver = (uint32_t)(sizeof(nvmlProcessesUtilizationInfo_v1_t) | (1U << 24U));
-	if (device != &fake_device_sentinel || info == NULL || info->version != expected_ver) {
+	if (info == NULL || info->version != expected_ver) {
+		return NVML_ERROR_INVALID_ARGUMENT;
+	}
+	if (device == &inline_boundary_device || device == &heap_spill_device) {
+		uint32_t n = (device == &inline_boundary_device) ? 24U : 40U;
+		if (info->procUtilArray == NULL || info->processSamplesCount < n) {
+			info->processSamplesCount = n;
+			return NVML_ERROR_INSUFFICIENT_SIZE;
+		}
+		for (uint32_t i = 0; i < n; i++) {
+			info->procUtilArray[i].pid = 2000U + i;
+			info->procUtilArray[i].timeStamp = info->lastSeenTimeStamp + 500000ULL;
+			info->procUtilArray[i].ofaUtil = 12U;
+		}
+		info->processSamplesCount = n;
+		return NVML_SUCCESS;
+	}
+	if (device != &fake_device_sentinel) {
 		return NVML_ERROR_INVALID_ARGUMENT;
 	}
 	if (info->procUtilArray == NULL) {
@@ -181,11 +254,11 @@ nvmlReturn_t nvmlDeviceGetProcessesUtilizationInfo(
 	}
 	if (!ext_resize_triggered) {
 		ext_resize_triggered = 1;
-		info->processSamplesCount = 24;
+		info->processSamplesCount = 36;
 		return NVML_ERROR_INSUFFICIENT_SIZE;
 	}
-	if (info->processSamplesCount < 24) {
-		info->processSamplesCount = 24;
+	if (info->processSamplesCount < 36) {
+		info->processSamplesCount = 36;
 		return NVML_ERROR_INSUFFICIENT_SIZE;
 	}
 	info->procUtilArray[0].timeStamp = info->lastSeenTimeStamp + 500000ULL;
@@ -202,12 +275,29 @@ nvmlReturn_t nvmlDeviceGetRunningProcessDetailList(
 	nvmlProcessDetailList_v1_t *plist
 ) {
 	uint32_t expected_ver = (uint32_t)(sizeof(nvmlProcessDetailList_v1_t) | (1U << 24U));
-	if (device != &fake_device_sentinel || plist == NULL || plist->version != expected_ver || plist->procArray == NULL) {
+	if (plist == NULL || plist->version != expected_ver || plist->procArray == NULL) {
 		return NVML_ERROR_INVALID_ARGUMENT;
 	}
-	// Require resize retry on mode == 2 (MPS) when initial cap is 16.
-	if (plist->mode == 2 && plist->numProcArrayEntries < 18) {
-		plist->numProcArrayEntries = 18;
+	if (device == &inline_boundary_device || device == &heap_spill_device) {
+		uint32_t n = (device == &inline_boundary_device) ? 24U : 40U;
+		if (plist->numProcArrayEntries < n) {
+			plist->numProcArrayEntries = n;
+			return NVML_ERROR_INSUFFICIENT_SIZE;
+		}
+		for (uint32_t i = 0; i < n; i++) {
+			plist->procArray[i].pid = 3000U + i;
+			plist->procArray[i].usedGpuMemory = 4096ULL;
+			plist->procArray[i].usedGpuCcProtectedMemory = 2048ULL;
+		}
+		plist->numProcArrayEntries = n;
+		return NVML_SUCCESS;
+	}
+	if (device != &fake_device_sentinel) {
+		return NVML_ERROR_INVALID_ARGUMENT;
+	}
+	// Require resize retry on mode == 2 (MPS) when initial inline cap (32) is exceeded.
+	if (plist->mode == 2 && plist->numProcArrayEntries < 36) {
+		plist->numProcArrayEntries = 36;
 		return NVML_ERROR_INSUFFICIENT_SIZE;
 	}
 	plist->procArray[0].pid = 300 + plist->mode;
@@ -264,9 +354,48 @@ nvmlReturn_t nvmlDeviceGetRunningProcessDetailList(
 		t.Fatalf("unexpected ProcessDetailList: %+v", details)
 	}
 
-	// 4. Unknown UUID returns NVML error cleanly.
+	// 4. Verify 17..32 inline boundary (zero C-heap allocs), >32 heap spill, and SystemGetConfComputeState.
+	verifyBridgeInlineHeapAndConfCompute(t, bridge)
+
+	// 5. Unknown UUID returns NVML error cleanly.
 	if _, ret := bridge.GetProcessUtilization("GPU-MISSING", 0); ret != nvml.ERROR_INVALID_ARGUMENT {
 		t.Fatalf("missing UUID ret = %v, want ERROR_INVALID_ARGUMENT", ret)
+	}
+}
+
+func verifyBridgeInlineHeapAndConfCompute(t *testing.T, bridge *cgoNvmlBridge) {
+	t.Helper()
+	// Boundary count = 24 (in 17..32) MUST stay entirely in inlineBuf (usedHeap == false, zero C-heap allocs).
+	s24, usedHeap, ret := bridge.getProcessUtilizationInternal("GPU-INLINE-24", 1_000_000)
+	if ret != nvml.SUCCESS || usedHeap || len(s24) != 24 || s24[23].Pid != 1023 {
+		t.Fatalf("count=24 GetProcessUtilization: ret=%v usedHeap=%v len=%d", ret, usedHeap, len(s24))
+	}
+	i24, usedHeap, ret := bridge.getProcessesUtilizationInfoInternal("GPU-INLINE-24", 1_000_000)
+	if ret != nvml.SUCCESS || usedHeap || len(i24) != 24 || i24[23].Pid != 2023 {
+		t.Fatalf("count=24 GetProcessesUtilizationInfo: ret=%v usedHeap=%v len=%d", ret, usedHeap, len(i24))
+	}
+	d24, usedHeap, ret := bridge.getRunningProcessDetailListInternal("GPU-INLINE-24", 0)
+	if ret != nvml.SUCCESS || usedHeap || len(d24) != 24 || d24[23].Pid != 3023 {
+		t.Fatalf("count=24 GetRunningProcessDetailList: ret=%v usedHeap=%v len=%d", ret, usedHeap, len(d24))
+	}
+
+	// Count = 40 (> 32) spills cleanly to C heap (usedHeap == true) and frees properly.
+	s40, usedHeap, ret := bridge.getProcessUtilizationInternal("GPU-HEAP-40", 1_000_000)
+	if ret != nvml.SUCCESS || !usedHeap || len(s40) != 40 || s40[39].Pid != 1039 {
+		t.Fatalf("count=40 GetProcessUtilization: ret=%v usedHeap=%v len=%d", ret, usedHeap, len(s40))
+	}
+	i40, usedHeap, ret := bridge.getProcessesUtilizationInfoInternal("GPU-HEAP-40", 1_000_000)
+	if ret != nvml.SUCCESS || !usedHeap || len(i40) != 40 || i40[39].Pid != 2039 {
+		t.Fatalf("count=40 GetProcessesUtilizationInfo: ret=%v usedHeap=%v len=%d", ret, usedHeap, len(i40))
+	}
+	d40, usedHeap, ret := bridge.getRunningProcessDetailListInternal("GPU-HEAP-40", 0)
+	if ret != nvml.SUCCESS || !usedHeap || len(d40) != 40 || d40[39].Pid != 3039 {
+		t.Fatalf("count=40 GetRunningProcessDetailList: ret=%v usedHeap=%v len=%d", ret, usedHeap, len(d40))
+	}
+
+	ccState, ret := bridge.GetSystemConfComputeState()
+	if ret != nvml.SUCCESS || ccState.Environment != 2 || ccState.CcFeature != 1 || ccState.DevToolsMode != 0 {
+		t.Fatalf("GetSystemConfComputeState = (%+v, %v), want ({2 1 0}, SUCCESS)", ccState, ret)
 	}
 }
 
@@ -281,5 +410,8 @@ func TestCgoBridgeMissingSymbolsReturnFunctionNotFound(t *testing.T) {
 	}
 	if _, ret := bridge.GetRunningProcessDetailList("GPU-NONE", 0); ret != nvml.ERROR_FUNCTION_NOT_FOUND {
 		t.Fatalf("GetRunningProcessDetailList without libnvidia-ml = %v, want ERROR_FUNCTION_NOT_FOUND", ret)
+	}
+	if _, ret := bridge.GetSystemConfComputeState(); ret != nvml.ERROR_FUNCTION_NOT_FOUND {
+		t.Fatalf("GetSystemConfComputeState without libnvidia-ml = %v, want ERROR_FUNCTION_NOT_FOUND", ret)
 	}
 }

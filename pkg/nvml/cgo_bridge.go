@@ -65,7 +65,16 @@ typedef struct {
 	bridge_nvml_process_detail_v1_t *procArray;
 } bridge_nvml_process_detail_list_v1_t;
 
+typedef struct {
+	uint32_t environment;
+	uint32_t ccFeature;
+	uint32_t devToolsMode;
+} bridge_nvml_conf_compute_system_state_t;
+
 typedef bridge_nvml_return_t (*fn_get_handle_by_uuid_t)(const char *, bridge_nvml_device_t *);
+typedef bridge_nvml_return_t (*fn_get_system_conf_compute_state_t)(
+	bridge_nvml_conf_compute_system_state_t *
+);
 typedef bridge_nvml_return_t (*fn_get_process_util_t)(
 	bridge_nvml_device_t,
 	bridge_nvml_process_util_sample_t *,
@@ -106,6 +115,15 @@ static size_t bridge_offset_detail_count(void) {
 }
 static size_t bridge_offset_detail_array(void) {
 	return offsetof(bridge_nvml_process_detail_list_v1_t, procArray);
+}
+static size_t bridge_offset_cc_env(void) {
+	return offsetof(bridge_nvml_conf_compute_system_state_t, environment);
+}
+static size_t bridge_offset_cc_feature(void) {
+	return offsetof(bridge_nvml_conf_compute_system_state_t, ccFeature);
+}
+static size_t bridge_offset_cc_devtools(void) {
+	return offsetof(bridge_nvml_conf_compute_system_state_t, devToolsMode);
 }
 
 static uint32_t bridge_cap_with_headroom(uint32_t needed) {
@@ -148,6 +166,18 @@ static bridge_nvml_return_t bridge_get_handle_by_uuid(
 	return fn(uuid, out_dev);
 }
 
+static bridge_nvml_return_t bridge_get_system_conf_compute_state(
+	void *fn_ptr,
+	bridge_nvml_conf_compute_system_state_t *out_state
+) {
+	if (fn_ptr == NULL || out_state == NULL) {
+		return BRIDGE_NVML_ERROR_FUNCTION_NOT_FOUND;
+	}
+	memset(out_state, 0, sizeof(*out_state));
+	fn_get_system_conf_compute_state_t fn = (fn_get_system_conf_compute_state_t)fn_ptr;
+	return fn(out_state);
+}
+
 static bridge_nvml_return_t bridge_get_process_utilization(
 	void *fn_ptr,
 	bridge_nvml_device_t dev,
@@ -173,7 +203,9 @@ static bridge_nvml_return_t bridge_get_process_utilization(
 		return BRIDGE_NVML_SUCCESS;
 	}
 
-	uint32_t cap = bridge_cap_with_headroom(count);
+	uint32_t cap = (inline_buf != NULL && count <= inline_cap)
+		? inline_cap
+		: bridge_cap_with_headroom(count);
 	for (int attempt = 0; attempt < 2; attempt++) {
 		int use_inline = (inline_buf != NULL && cap <= inline_cap);
 		bridge_nvml_process_util_sample_t *buf = inline_buf;
@@ -244,7 +276,9 @@ static bridge_nvml_return_t bridge_get_processes_utilization_info(
 		return BRIDGE_NVML_SUCCESS;
 	}
 
-	uint32_t cap = bridge_cap_with_headroom(probe.processSamplesCount);
+	uint32_t cap = (inline_buf != NULL && probe.processSamplesCount <= inline_cap)
+		? inline_cap
+		: bridge_cap_with_headroom(probe.processSamplesCount);
 	for (int attempt = 0; attempt < 2; attempt++) {
 		int use_inline = (inline_buf != NULL && cap <= inline_cap);
 		bridge_nvml_process_util_info_v1_t *buf = inline_buf;
@@ -308,7 +342,9 @@ static bridge_nvml_return_t bridge_get_running_process_detail_list(
 	}
 	fn_get_running_process_detail_list_t fn = (fn_get_running_process_detail_list_t)fn_ptr;
 
-	uint32_t cap = BRIDGE_MIN_HEADROOM;
+	uint32_t cap = (inline_buf != NULL && inline_cap >= BRIDGE_MIN_HEADROOM)
+		? inline_cap
+		: BRIDGE_MIN_HEADROOM;
 	bridge_nvml_return_t ret = BRIDGE_NVML_SUCCESS;
 	for (int attempt = 0; attempt < 2; attempt++) {
 		int use_inline = (inline_buf != NULL && cap <= inline_cap);
@@ -372,6 +408,7 @@ type nvmlBridge interface {
 	GetProcessUtilization(uuid string, lastSeenTs uint64) ([]nvml.ProcessUtilizationSample, nvml.Return)
 	GetProcessesUtilizationInfo(uuid string, lastSeenTs uint64) ([]nvml.ProcessUtilizationInfo_v1, nvml.Return)
 	GetRunningProcessDetailList(uuid string, mode uint32) ([]nvml.ProcessDetail_v1, nvml.Return)
+	GetSystemConfComputeState() (nvml.ConfComputeSystemState, nvml.Return)
 	InvalidateHandle(uuid string)
 }
 
@@ -383,6 +420,7 @@ type cgoNvmlBridge struct {
 	fnGetProcessUtil        unsafe.Pointer
 	fnGetProcessesUtilInfo  unsafe.Pointer
 	fnGetRunningProcDetails unsafe.Pointer
+	fnGetConfComputeState   unsafe.Pointer
 	handlesByUUID           map[string]C.bridge_nvml_device_t
 }
 
@@ -420,6 +458,7 @@ func (b *cgoNvmlBridge) resolveSymbolsLocked() {
 	b.fnGetProcessUtil = resolveCgoSymbol(b.dlHandle, "nvmlDeviceGetProcessUtilization")
 	b.fnGetProcessesUtilInfo = resolveCgoSymbol(b.dlHandle, "nvmlDeviceGetProcessesUtilizationInfo")
 	b.fnGetRunningProcDetails = resolveCgoSymbol(b.dlHandle, "nvmlDeviceGetRunningProcessDetailList")
+	b.fnGetConfComputeState = resolveCgoSymbol(b.dlHandle, "nvmlSystemGetConfComputeState")
 }
 
 func resolveCgoSymbol(dlHandle unsafe.Pointer, name string) unsafe.Pointer {
@@ -461,18 +500,26 @@ func (b *cgoNvmlBridge) GetProcessUtilization(
 	uuid string,
 	lastSeenTs uint64,
 ) ([]nvml.ProcessUtilizationSample, nvml.Return) {
+	samples, _, ret := b.getProcessUtilizationInternal(uuid, lastSeenTs)
+	return samples, ret
+}
+
+func (b *cgoNvmlBridge) getProcessUtilizationInternal(
+	uuid string,
+	lastSeenTs uint64,
+) ([]nvml.ProcessUtilizationSample, bool, nvml.Return) {
 	if b == nil {
-		return nil, nvml.ERROR_FUNCTION_NOT_FOUND
+		return nil, false, nvml.ERROR_FUNCTION_NOT_FOUND
 	}
 	b.mu.Lock()
 	dev, ret := b.getDeviceHandleLocked(uuid)
 	fn := b.fnGetProcessUtil
 	b.mu.Unlock()
 	if ret != nvml.SUCCESS {
-		return nil, ret
+		return nil, false, ret
 	}
 	if fn == nil {
-		return nil, nvml.ERROR_FUNCTION_NOT_FOUND
+		return nil, false, nvml.ERROR_FUNCTION_NOT_FOUND
 	}
 
 	var inlineBuf [bridgeInlineBufferCap]C.bridge_nvml_process_util_sample_t
@@ -487,6 +534,7 @@ func (b *cgoNvmlBridge) GetProcessUtilization(
 		&heapBuf,
 		&cCount,
 	))
+	usedHeap := heapBuf != nil
 	if heapBuf != nil {
 		defer C.free(unsafe.Pointer(heapBuf))
 	}
@@ -494,10 +542,10 @@ func (b *cgoNvmlBridge) GetProcessUtilization(
 		if isDeviceInvalidatingError(ret) {
 			b.InvalidateHandle(uuid)
 		}
-		return nil, ret
+		return nil, usedHeap, ret
 	}
 	if cCount == 0 {
-		return nil, nvml.SUCCESS
+		return nil, usedHeap, nvml.SUCCESS
 	}
 
 	srcPtr := &inlineBuf[0]
@@ -516,25 +564,33 @@ func (b *cgoNvmlBridge) GetProcessUtilization(
 			DecUtil:   uint32(s.decUtil),
 		}
 	}
-	return out, nvml.SUCCESS
+	return out, usedHeap, nvml.SUCCESS
 }
 
 func (b *cgoNvmlBridge) GetProcessesUtilizationInfo(
 	uuid string,
 	lastSeenTs uint64,
 ) ([]nvml.ProcessUtilizationInfo_v1, nvml.Return) {
+	infos, _, ret := b.getProcessesUtilizationInfoInternal(uuid, lastSeenTs)
+	return infos, ret
+}
+
+func (b *cgoNvmlBridge) getProcessesUtilizationInfoInternal(
+	uuid string,
+	lastSeenTs uint64,
+) ([]nvml.ProcessUtilizationInfo_v1, bool, nvml.Return) {
 	if b == nil {
-		return nil, nvml.ERROR_FUNCTION_NOT_FOUND
+		return nil, false, nvml.ERROR_FUNCTION_NOT_FOUND
 	}
 	b.mu.Lock()
 	dev, ret := b.getDeviceHandleLocked(uuid)
 	fn := b.fnGetProcessesUtilInfo
 	b.mu.Unlock()
 	if ret != nvml.SUCCESS {
-		return nil, ret
+		return nil, false, ret
 	}
 	if fn == nil {
-		return nil, nvml.ERROR_FUNCTION_NOT_FOUND
+		return nil, false, nvml.ERROR_FUNCTION_NOT_FOUND
 	}
 
 	var inlineBuf [bridgeInlineBufferCap]C.bridge_nvml_process_util_info_v1_t
@@ -549,6 +605,7 @@ func (b *cgoNvmlBridge) GetProcessesUtilizationInfo(
 		&heapBuf,
 		&cCount,
 	))
+	usedHeap := heapBuf != nil
 	if heapBuf != nil {
 		defer C.free(unsafe.Pointer(heapBuf))
 	}
@@ -556,10 +613,10 @@ func (b *cgoNvmlBridge) GetProcessesUtilizationInfo(
 		if isDeviceInvalidatingError(ret) {
 			b.InvalidateHandle(uuid)
 		}
-		return nil, ret
+		return nil, usedHeap, ret
 	}
 	if cCount == 0 {
-		return nil, nvml.SUCCESS
+		return nil, usedHeap, nvml.SUCCESS
 	}
 
 	srcPtr := &inlineBuf[0]
@@ -580,25 +637,33 @@ func (b *cgoNvmlBridge) GetProcessesUtilizationInfo(
 			OfaUtil:   uint32(s.ofaUtil),
 		}
 	}
-	return out, nvml.SUCCESS
+	return out, usedHeap, nvml.SUCCESS
 }
 
 func (b *cgoNvmlBridge) GetRunningProcessDetailList(
 	uuid string,
 	mode uint32,
 ) ([]nvml.ProcessDetail_v1, nvml.Return) {
+	details, _, ret := b.getRunningProcessDetailListInternal(uuid, mode)
+	return details, ret
+}
+
+func (b *cgoNvmlBridge) getRunningProcessDetailListInternal(
+	uuid string,
+	mode uint32,
+) ([]nvml.ProcessDetail_v1, bool, nvml.Return) {
 	if b == nil {
-		return nil, nvml.ERROR_FUNCTION_NOT_FOUND
+		return nil, false, nvml.ERROR_FUNCTION_NOT_FOUND
 	}
 	b.mu.Lock()
 	dev, ret := b.getDeviceHandleLocked(uuid)
 	fn := b.fnGetRunningProcDetails
 	b.mu.Unlock()
 	if ret != nvml.SUCCESS {
-		return nil, ret
+		return nil, false, ret
 	}
 	if fn == nil {
-		return nil, nvml.ERROR_FUNCTION_NOT_FOUND
+		return nil, false, nvml.ERROR_FUNCTION_NOT_FOUND
 	}
 
 	var inlineBuf [bridgeInlineBufferCap]C.bridge_nvml_process_detail_v1_t
@@ -613,6 +678,7 @@ func (b *cgoNvmlBridge) GetRunningProcessDetailList(
 		&heapBuf,
 		&cCount,
 	))
+	usedHeap := heapBuf != nil
 	if heapBuf != nil {
 		defer C.free(unsafe.Pointer(heapBuf))
 	}
@@ -620,10 +686,10 @@ func (b *cgoNvmlBridge) GetRunningProcessDetailList(
 		if isDeviceInvalidatingError(ret) {
 			b.InvalidateHandle(uuid)
 		}
-		return nil, ret
+		return nil, usedHeap, ret
 	}
 	if cCount == 0 {
-		return nil, nvml.SUCCESS
+		return nil, usedHeap, nvml.SUCCESS
 	}
 
 	srcPtr := &inlineBuf[0]
@@ -641,7 +707,31 @@ func (b *cgoNvmlBridge) GetRunningProcessDetailList(
 			UsedGpuCcProtectedMemory: uint64(s.usedGpuCcProtectedMemory),
 		}
 	}
-	return out, nvml.SUCCESS
+	return out, usedHeap, nvml.SUCCESS
+}
+
+func (b *cgoNvmlBridge) GetSystemConfComputeState() (nvml.ConfComputeSystemState, nvml.Return) {
+	if b == nil {
+		return nvml.ConfComputeSystemState{}, nvml.ERROR_FUNCTION_NOT_FOUND
+	}
+	b.mu.Lock()
+	b.resolveSymbolsLocked()
+	fn := b.fnGetConfComputeState
+	b.mu.Unlock()
+	if fn == nil {
+		return nvml.ConfComputeSystemState{}, nvml.ERROR_FUNCTION_NOT_FOUND
+	}
+
+	var cState C.bridge_nvml_conf_compute_system_state_t
+	ret := nvml.Return(C.bridge_get_system_conf_compute_state(fn, &cState))
+	if ret != nvml.SUCCESS {
+		return nvml.ConfComputeSystemState{}, ret
+	}
+	return nvml.ConfComputeSystemState{
+		Environment:  uint32(cState.environment),
+		CcFeature:    uint32(cState.ccFeature),
+		DevToolsMode: uint32(cState.devToolsMode),
+	}, nvml.SUCCESS
 }
 
 type bridgeAbiLayout struct {
@@ -658,6 +748,10 @@ type bridgeAbiLayout struct {
 	processDetailListOffsetMode     uintptr
 	processDetailListOffsetCount    uintptr
 	processDetailListOffsetArray    uintptr
+	confComputeStateSize            uintptr
+	confComputeStateOffsetEnv       uintptr
+	confComputeStateOffsetFeature   uintptr
+	confComputeStateOffsetDevTools  uintptr
 }
 
 func getBridgeAbiLayout() bridgeAbiLayout {
@@ -675,5 +769,9 @@ func getBridgeAbiLayout() bridgeAbiLayout {
 		processDetailListOffsetMode:     uintptr(C.bridge_offset_detail_mode()),
 		processDetailListOffsetCount:    uintptr(C.bridge_offset_detail_count()),
 		processDetailListOffsetArray:    uintptr(C.bridge_offset_detail_array()),
+		confComputeStateSize:            uintptr(C.sizeof_bridge_nvml_conf_compute_system_state_t),
+		confComputeStateOffsetEnv:       uintptr(C.bridge_offset_cc_env()),
+		confComputeStateOffsetFeature:   uintptr(C.bridge_offset_cc_feature()),
+		confComputeStateOffsetDevTools:  uintptr(C.bridge_offset_cc_devtools()),
 	}
 }

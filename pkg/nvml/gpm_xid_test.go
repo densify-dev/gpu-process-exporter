@@ -635,6 +635,132 @@ func TestSustainedGpuIsLostExpiresCapacityAndRetainsThenExpiresXidWithRateLimite
 	}
 }
 
+func TestGetUuidGpuIsLostAndWaitOnlyGpuIsLostRetiresCapacityWithoutFabricatedXid(t *testing.T) {
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	cfg := &config.Config{
+		NodeName:                  testNodeNameNVML,
+		HostProcMountPoint:        t.TempDir(),
+		DriverPollInterval:        time.Second,
+		ScrapeInterval:            20 * time.Second,
+		DeviceMetricsPollInterval: 5 * time.Second,
+		CollectDeviceMetrics:      true,
+	}
+	now := time.Unix(1700000000, 0).UTC()
+
+	// Part A: Index lookup succeeds, but device.GetUUID() returns ERROR_GPU_IS_LOST after an XID 79 event.
+	dev0 := newBaseMockDevice("GPU-UUID-OK-0", "NVIDIA H100 80GB HBM3")
+	dev1Lost := false
+	dev1 := newBaseMockDevice("GPU-UUID-LOST-1", "NVIDIA H100 80GB HBM3")
+	dev1.GetUUIDFunc = func() (string, nvmlapi.Return) {
+		if dev1Lost {
+			return "", nvmlapi.ERROR_GPU_IS_LOST
+		}
+		return "GPU-UUID-LOST-1", nvmlapi.SUCCESS
+	}
+	dev0.RegisterEventsFunc = func(uint64, nvmlapi.EventSet) nvmlapi.Return { return nvmlapi.SUCCESS }
+	dev1.RegisterEventsFunc = func(uint64, nvmlapi.EventSet) nvmlapi.Return { return nvmlapi.SUCCESS }
+
+	var queuedEvents []nvmlapi.EventData
+	waitOnlyLost := false
+	mc, gmp := newDeviceTestCollector(cfg)
+	mc.nowFn = func() time.Time { return now }
+	mc.eventSetCreateFn = func() (nvmlapi.EventSet, nvmlapi.Return) {
+		return &nvmlmock.EventSet{
+			WaitFunc: func(uint32) (nvmlapi.EventData, nvmlapi.Return) {
+				if len(queuedEvents) > 0 {
+					ev := queuedEvents[0]
+					queuedEvents = queuedEvents[1:]
+					return ev, nvmlapi.SUCCESS
+				}
+				if waitOnlyLost {
+					return nvmlapi.EventData{}, nvmlapi.ERROR_GPU_IS_LOST
+				}
+				return nvmlapi.EventData{}, nvmlapi.ERROR_TIMEOUT
+			},
+			FreeFunc: func() nvmlapi.Return { return nvmlapi.SUCCESS },
+		}, nvmlapi.SUCCESS
+	}
+
+	run := func() {
+		mc.collect(
+			func() (int, nvmlapi.Return) { return 2, nvmlapi.SUCCESS },
+			func(idx int) (nvmlapi.Device, nvmlapi.Return) {
+				if idx == 0 {
+					return dev0, nvmlapi.SUCCESS
+				}
+				return dev1, nvmlapi.SUCCESS
+			},
+		)
+	}
+
+	run()
+	families := gatherDeviceFamilies(t, gmp.DeviceCollector)
+	if got := len(families[gpuprom.MetricDeviceMemoryTotalBytesName].GetMetric()); got != 2 {
+		t.Fatalf("healthy memory_total_bytes series count = %d, want 2", got)
+	}
+
+	// GPU-1 drops during GetUUID() with queued XID 79: dead 80 GiB capacity must expire immediately,
+	// XID 79 must be retained for 1.5 * 20s = 30s and then expire, and GetUUID log must be rate-limited!
+	dev1Lost = true
+	queuedEvents = []nvmlapi.EventData{{
+		Device:    dev1,
+		EventType: nvmlapi.EventTypeXidCriticalError,
+		EventData: 79,
+	}}
+	now = now.Add(time.Second)
+	run()
+
+	families = gatherDeviceFamilies(t, gmp.DeviceCollector)
+	if got := len(families[gpuprom.MetricDeviceMemoryTotalBytesName].GetMetric()); got != 1 {
+		t.Fatalf("memory_total_bytes count after GetUUID ERROR_GPU_IS_LOST = %d, want 1", got)
+	}
+	if got, ok := metricSingleValue(t, families, gpuprom.MetricDeviceXidErrorsTotalName); !ok || got != 1 {
+		t.Fatalf("retained XID 79 after GetUUID ERROR_GPU_IS_LOST = %v (ok=%v), want 1", got, ok)
+	}
+
+	for sec := 0; sec < 34; sec++ {
+		now = now.Add(time.Second)
+		run()
+	}
+	families = gatherDeviceFamilies(t, gmp.DeviceCollector)
+	if _, ok := families[gpuprom.MetricDeviceXidErrorsTotalName]; ok {
+		t.Fatal("retained XID 79 after GetUUID ERROR_GPU_IS_LOST must expire after 1.5 * SCRAPE_INTERVAL")
+	}
+	uuidErrCount := strings.Count(logBuf.String(), "get uuid for device index 1 failed: ERROR_GPU_IS_LOST")
+	if uuidErrCount < 1 || uuidErrCount > 3 {
+		t.Fatalf("GetUUID ERROR_GPU_IS_LOST log count over 35s = %d, want rate-limited 1..3", uuidErrCount)
+	}
+
+	// Part B: GPU-1 recovers, then drops again where EventSet.Wait(0) returns ONLY ERROR_GPU_IS_LOST
+	// without delivering any EventData XID record -> dead capacity must retire and 0 fabricated XID series may appear!
+	dev1Lost = false
+	now = now.Add(time.Second)
+	run()
+	families = gatherDeviceFamilies(t, gmp.DeviceCollector)
+	if got := len(families[gpuprom.MetricDeviceMemoryTotalBytesName].GetMetric()); got != 2 {
+		t.Fatalf("recovered memory_total_bytes count = %d, want 2", got)
+	}
+
+	dev1Lost = true
+	waitOnlyLost = true
+	now = now.Add(time.Second)
+	run()
+	families = gatherDeviceFamilies(t, gmp.DeviceCollector)
+	if got := len(families[gpuprom.MetricDeviceMemoryTotalBytesName].GetMetric()); got != 1 {
+		t.Fatalf("memory_total_bytes count on Wait(0)-only ERROR_GPU_IS_LOST = %d, want 1", got)
+	}
+	if _, ok := families[gpuprom.MetricDeviceXidErrorsTotalName]; ok {
+		t.Fatal("Wait(0)-only ERROR_GPU_IS_LOST without EventData must not fabricate an XID counter series")
+	}
+	if !mc.xid.needsRebuild {
+		t.Fatal("Wait(0)-only ERROR_GPU_IS_LOST must schedule EventSet rebuild")
+	}
+}
+
 func TestConcurrentCollectStorePurgeAndHttpScrapeRace(t *testing.T) {
 	cfg := &config.Config{
 		NodeName:                  testNodeNameNVML,

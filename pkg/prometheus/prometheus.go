@@ -138,9 +138,20 @@ func NewGpuMetricsProvider() *GpuMetricsProvider {
 	}
 }
 
+func newMetricsHandler(reg prometheus.Registerer, gatherer prometheus.Gatherer) http.Handler {
+	handler := promhttp.HandlerFor(gatherer, promhttp.HandlerOpts{
+		EnableOpenMetrics:                   true,
+		EnableOpenMetricsTextCreatedSamples: true,
+	})
+	if reg != nil {
+		return promhttp.InstrumentMetricHandler(reg, handler)
+	}
+	return handler
+}
+
 func (gmp *GpuMetricsProvider) ListenAndServe(ctx context.Context, cfg *config.Config) error {
 	mux := http.NewServeMux()
-	mux.Handle(cfg.ExporterEndpoint, promhttp.Handler())
+	mux.Handle(cfg.ExporterEndpoint, newMetricsHandler(prometheus.DefaultRegisterer, prometheus.DefaultGatherer))
 	server := &http.Server{
 		Addr:              ":" + strconv.FormatUint(cfg.ExporterPort, 10),
 		Handler:           mux,

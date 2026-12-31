@@ -443,3 +443,43 @@ func TestZombieWorkerWithEmptyCmdlineAndPythonCommDoesNotWithholdActiveMpsGpu(t 
 		t.Fatalf("cidPytorch MemoryBytes with zombie worker = %v, want %v (not wiped out!)", got[cidPytorch], float64(13*gib))
 	}
 }
+
+func TestSystemConfComputeDisabledSkipsProtectedMemoryQueries(t *testing.T) {
+	const cidA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	device := &nvmlmock.Device{
+		GetComputeRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			return []nvmlapi.ProcessInfo{{Pid: 701, UsedGpuMemory: 4096}}, nvmlapi.SUCCESS
+		},
+		GetMPSComputeRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			return nil, nvmlapi.ERROR_NOT_SUPPORTED
+		},
+	}
+
+	mc, gmp := newMpsAttributionTest(t, []mpsTestProc{
+		{pid: 701, containerID: cidA, cmdline: []byte("/usr/bin/python3\x00")},
+	}, device)
+	detailCalls := 0
+	ccFeature := uint32(0)
+	mc.bridge = &fakeNvmlBridge{
+		getConfComputeStateFn: func() (nvmlapi.ConfComputeSystemState, nvmlapi.Return) {
+			return nvmlapi.ConfComputeSystemState{CcFeature: ccFeature}, nvmlapi.SUCCESS
+		},
+		getDetailFn: func(string, uint32) ([]nvmlapi.ProcessDetail_v1, nvmlapi.Return) {
+			detailCalls++
+			return []nvmlapi.ProcessDetail_v1{{Pid: 701, UsedGpuCcProtectedMemory: 2048}}, nvmlapi.SUCCESS
+		},
+	}
+
+	for i := 0; i < 3; i++ {
+		mc.collect(
+			func() (int, nvmlapi.Return) { return 1, nvmlapi.SUCCESS },
+			func(int) (nvmlapi.Device, nvmlapi.Return) { return device, nvmlapi.SUCCESS },
+		)
+	}
+	if detailCalls != 0 {
+		t.Fatalf("GetRunningProcessDetailList calls when CC disabled (ccFeature=0) = %d, want 0", detailCalls)
+	}
+	if got := gatherSeriesByContainer(t, gmp.ProtectedMemoryBytes); len(got) != 0 {
+		t.Fatalf("ProtectedMemoryBytes when CC disabled = %+v, want empty", got)
+	}
+}
