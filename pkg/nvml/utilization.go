@@ -13,24 +13,27 @@ import (
 )
 
 const (
-	maxUtilPercentUint32          = uint32(100)
-	defaultDriverBufferHorizonSec = 14.0
+	maxUtilPercentUint32           = uint32(100)
+	defaultDriverBufferHorizonSec  = 14.0
+	minRegressionProbeCadenceTicks = uint64(5)
 )
 
 type processUtilCursor struct {
-	lastSeenTs         uint64
-	periodSec          float64
-	samplesUnsupported bool
-	sawIdleNotFound    bool
+	lastSeenTs          uint64
+	periodSec           float64
+	samplesUnsupported  bool
+	sawIdleNotFound     bool
+	emptyNotFoundStreak uint64
 }
 
 type sharedGpuSamples struct {
-	available  bool
-	querySince uint64
-	valType    nvml.ValueType
-	samples    []nvml.Sample
-	ret        nvml.Return
-	regressed  bool
+	available       bool
+	querySince      uint64
+	valType         nvml.ValueType
+	samples         []nvml.Sample
+	ret             nvml.Return
+	regressed       bool
+	notFoundHandled bool
 }
 
 type unifiedProcessUtilResult struct {
@@ -164,7 +167,7 @@ func computeBracketWindowSeconds(
 	// When GetSamples ran continuously without an unadvanced idle gap and newestTs - since is well
 	// within NVML's ~14s ring-buffer retention horizon, zero ring-buffer eviction occurred:
 	// exact newestTs - since is immune to adaptive P-state cadence and driver timer jitter.
-	horizonSec := max(minNoEvictionHorizonSec, noEvictionPollMultiplier*pollIntervalSec)
+	horizonSec := noEvictionHorizonForPollSeconds(pollIntervalSec)
 	if since > 0 && newestTs > since && !sawIdleGap {
 		totalSpanSec := float64(newestTs-since) / microSecondsInSecond
 		if totalSpanSec <= horizonSec {
@@ -247,6 +250,7 @@ func (mc *MetricsCollector) readUnifiedProcessUtilization(
 	if !samplesUnsupported {
 		for attempt := 0; attempt < 2; attempt++ {
 			done, retry := mc.tryUnifiedBracketAttempt(
+				attempt,
 				uuid,
 				device,
 				state,
@@ -304,7 +308,42 @@ func (mc *MetricsCollector) readUnifiedProcessUtilization(
 	return out
 }
 
+func (mc *MetricsCollector) regressionProbeCadenceTicks() uint64 {
+	return max(minRegressionProbeCadenceTicks, mc.slowPollTicks())
+}
+
+func (mc *MetricsCollector) shouldRunGpuSamplesRegressionProbe(
+	state *deviceState,
+	procCursor *processUtilCursor,
+) bool {
+	cadence := mc.regressionProbeCadenceTicks()
+	if state != nil {
+		state.gpuSamplesEmptyStreak++
+		if state.gpuSamplesEmptyStreak >= cadence {
+			state.gpuSamplesEmptyStreak = 0
+			return true
+		}
+		return false
+	}
+	procCursor.emptyNotFoundStreak++
+	if procCursor.emptyNotFoundStreak >= cadence {
+		procCursor.emptyNotFoundStreak = 0
+		return true
+	}
+	return false
+}
+
+func resetGpuSamplesEmptyStreak(state *deviceState, procCursor *processUtilCursor) {
+	if state != nil {
+		state.gpuSamplesEmptyStreak = 0
+	}
+	if procCursor != nil {
+		procCursor.emptyNotFoundStreak = 0
+	}
+}
+
 func (mc *MetricsCollector) tryUnifiedBracketAttempt(
+	attempt int,
 	uuid string,
 	device nvml.Device,
 	state *deviceState,
@@ -342,18 +381,22 @@ func (mc *MetricsCollector) tryUnifiedBracketAttempt(
 	if beforeRet != nvml.SUCCESS && beforeRet != nvml.ERROR_NOT_FOUND {
 		return true, false
 	}
-	if querySince > 0 && beforeRet == nvml.ERROR_NOT_FOUND {
-		if mc.recoverBracketTimestampRegression(
-			device,
-			state,
-			querySince,
-			procCursor,
-			*procActive,
-			extCursor,
-			*extActive,
-			out,
-		) {
-			return true, false
+	if beforeRet == nvml.SUCCESS {
+		resetGpuSamplesEmptyStreak(state, procCursor)
+	} else if querySince > 0 {
+		if attempt == 0 && mc.shouldRunGpuSamplesRegressionProbe(state, procCursor) {
+			if mc.recoverBracketTimestampRegression(
+				device,
+				state,
+				querySince,
+				procCursor,
+				*procActive,
+				extCursor,
+				*extActive,
+				out,
+			) {
+				return true, false
+			}
 		}
 	}
 
@@ -380,11 +423,12 @@ func (mc *MetricsCollector) tryUnifiedBracketAttempt(
 	// and skip the redundant second GetSamples call.
 	if !*procActive && !*extActive {
 		out.sharedSm = sharedGpuSamples{
-			available:  true,
-			querySince: querySince,
-			valType:    valType,
-			samples:    beforeSamples,
-			ret:        beforeRet,
+			available:       true,
+			querySince:      querySince,
+			valType:         valType,
+			samples:         beforeSamples,
+			ret:             beforeRet,
+			notFoundHandled: querySince > 0 && beforeRet == nvml.ERROR_NOT_FOUND,
 		}
 		return true, false
 	}
@@ -396,13 +440,17 @@ func (mc *MetricsCollector) tryUnifiedBracketAttempt(
 		}
 		return true, false
 	}
+	if afterRet == nvml.SUCCESS {
+		resetGpuSamplesEmptyStreak(state, procCursor)
+	}
 	if afterRet == nvml.SUCCESS || afterRet == nvml.ERROR_NOT_FOUND {
 		out.sharedSm = sharedGpuSamples{
-			available:  true,
-			querySince: querySince,
-			valType:    afterValType,
-			samples:    afterSamples,
-			ret:        afterRet,
+			available:       true,
+			querySince:      querySince,
+			valType:         afterValType,
+			samples:         afterSamples,
+			ret:             afterRet,
+			notFoundHandled: querySince > 0 && afterRet == nvml.ERROR_NOT_FOUND,
 		}
 	}
 	afterAllTs, _ := extractSortedSampleTimestamps(afterSamples, querySince)
@@ -452,31 +500,45 @@ func (mc *MetricsCollector) recoverBracketTimestampRegression(
 		return false
 	}
 	_, rawMax0 := extractSortedSampleTimestamps(probeSamples, 0)
-	if rawMax0 == 0 || rawMax0 >= querySince {
+	maxCursorTs := querySince
+	if procActive && procCursor.lastSeenTs > maxCursorTs {
+		maxCursorTs = procCursor.lastSeenTs
+	}
+	if extActive && extCursor.lastSeenTs > maxCursorTs {
+		maxCursorTs = extCursor.lastSeenTs
+	}
+	if state != nil && !state.smUtil.unsupported && !state.smUtil.useFallback && state.smUtil.lastSeenTs > maxCursorTs {
+		maxCursorTs = state.smUtil.lastSeenTs
+	}
+	if rawMax0 == 0 || rawMax0 >= maxCursorTs {
 		return false
 	}
 	if procActive && procCursor.lastSeenTs > rawMax0 {
 		procCursor.lastSeenTs = rawMax0
 		procCursor.periodSec = 0
 		procCursor.sawIdleNotFound = false
+		procCursor.emptyNotFoundStreak = 0
 		out.procSampled = true
 	}
 	if extActive && extCursor.lastSeenTs > rawMax0 {
 		extCursor.lastSeenTs = rawMax0
 		extCursor.periodSec = 0
 		extCursor.sawIdleNotFound = false
+		extCursor.emptyNotFoundStreak = 0
 		out.extSampled = true
 	}
 	if state != nil && state.smUtil.lastSeenTs > rawMax0 {
 		state.smUtil.lastSeenTs = rawMax0
 		state.smUtil.samplePeriodSec = 0
 		state.smUtil.sawGap = false
+		state.smUtil.emptyNotFoundStreak = 0
 	}
 	out.sharedSm = sharedGpuSamples{
-		available:  true,
-		querySince: rawMax0,
-		ret:        nvml.ERROR_NOT_FOUND,
-		regressed:  true,
+		available:       true,
+		querySince:      rawMax0,
+		ret:             nvml.ERROR_NOT_FOUND,
+		regressed:       true,
+		notFoundHandled: true,
 	}
 	return true
 }
@@ -605,21 +667,25 @@ func readUnbracketedProcessUtilFallback[U Utilization](
 	}
 	if procRet == nvml.ERROR_NOT_FOUND {
 		if since > 0 {
-			if probeRecs, probeRet := readFn(0); probeRet == nvml.SUCCESS {
-				var rawMax0 uint64
-				for _, u := range probeRecs {
-					if getUtilizationPid(u) == 0 {
-						continue
+			cursor.emptyNotFoundStreak++
+			if cursor.emptyNotFoundStreak >= mc.regressionProbeCadenceTicks() {
+				cursor.emptyNotFoundStreak = 0
+				if probeRecs, probeRet := readFn(0); probeRet == nvml.SUCCESS {
+					var rawMax0 uint64
+					for _, u := range probeRecs {
+						if getUtilizationPid(u) == 0 {
+							continue
+						}
+						if ts := getUtilizationTimestamp(u); ts > rawMax0 {
+							rawMax0 = ts
+						}
 					}
-					if ts := getUtilizationTimestamp(u); ts > rawMax0 {
-						rawMax0 = ts
+					if rawMax0 > 0 && rawMax0 < since {
+						cursor.lastSeenTs = rawMax0
+						cursor.periodSec = 0
+						cursor.sawIdleNotFound = false
+						return nil, 0, true
 					}
-				}
-				if rawMax0 > 0 && rawMax0 < since {
-					cursor.lastSeenTs = rawMax0
-					cursor.periodSec = 0
-					cursor.sawIdleNotFound = false
-					return nil, 0, true
 				}
 			}
 		}
@@ -629,6 +695,7 @@ func readUnbracketedProcessUtilFallback[U Utilization](
 	if procRet != nvml.SUCCESS {
 		return nil, 0, false
 	}
+	cursor.emptyNotFoundStreak = 0
 
 	dedup, maxRecTs, regressed := deduplicateProcessUtilizations(recs, since)
 	if regressed {

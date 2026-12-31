@@ -22,10 +22,11 @@ import (
 )
 
 type fakeNvmlBridge struct {
-	getProcUtilFn         func(uuid string, lastSeenTs uint64) ([]nvmlapi.ProcessUtilizationSample, nvmlapi.Return)
-	getExtUtilFn          func(uuid string, lastSeenTs uint64) ([]nvmlapi.ProcessUtilizationInfo_v1, nvmlapi.Return)
-	getDetailFn           func(uuid string, mode uint32) ([]nvmlapi.ProcessDetail_v1, nvmlapi.Return)
-	getConfComputeStateFn func() (nvmlapi.ConfComputeSystemState, nvmlapi.Return)
+	getProcUtilFn            func(uuid string, lastSeenTs uint64) ([]nvmlapi.ProcessUtilizationSample, nvmlapi.Return)
+	getExtUtilFn             func(uuid string, lastSeenTs uint64) ([]nvmlapi.ProcessUtilizationInfo_v1, nvmlapi.Return)
+	getDetailFn              func(uuid string, mode uint32) ([]nvmlapi.ProcessDetail_v1, nvmlapi.Return)
+	getConfComputeStateFn    func() (nvmlapi.ConfComputeSystemState, nvmlapi.Return)
+	getConfComputeSettingsFn func() (nvmlapi.SystemConfComputeSettings, nvmlapi.Return)
 }
 
 func (f *fakeNvmlBridge) GetProcessUtilization(
@@ -63,6 +64,13 @@ func (f *fakeNvmlBridge) GetSystemConfComputeState() (nvmlapi.ConfComputeSystemS
 		return nvmlapi.ConfComputeSystemState{}, nvmlapi.ERROR_FUNCTION_NOT_FOUND
 	}
 	return f.getConfComputeStateFn()
+}
+
+func (f *fakeNvmlBridge) GetSystemConfComputeSettings() (nvmlapi.SystemConfComputeSettings, nvmlapi.Return) {
+	if f.getConfComputeSettingsFn == nil {
+		return nvmlapi.SystemConfComputeSettings{}, nvmlapi.ERROR_FUNCTION_NOT_FOUND
+	}
+	return f.getConfComputeSettingsFn()
 }
 
 func (f *fakeNvmlBridge) InvalidateHandle(string) {}
@@ -132,12 +140,37 @@ func newMultiContainerUtilTest(
 		}
 	}
 
+	modelName := testModelNameNVML
+	if device.GetNameFunc != nil {
+		if name, ret := device.GetNameFunc(); ret == nvmlapi.SUCCESS && name != "" {
+			modelName = name
+		}
+	} else {
+		device.GetNameFunc = func() (string, nvmlapi.Return) {
+			return modelName, nvmlapi.SUCCESS
+		}
+	}
 	info := &model.DeviceInfo{
 		Uuid:        uuid,
-		ModelName:   testModelNameNVML,
+		ModelName:   modelName,
 		TotalMemory: 80 * 1024 * model.MiB,
 	}
 	device.GetUUIDFunc = func() (string, nvmlapi.Return) { return uuid, nvmlapi.SUCCESS }
+	if device.GetAccountingModeFunc == nil {
+		device.GetAccountingModeFunc = func() (nvmlapi.EnableState, nvmlapi.Return) {
+			return nvmlapi.FEATURE_DISABLED, nvmlapi.SUCCESS
+		}
+	}
+	if device.GetMemoryInfo_v2Func == nil {
+		device.GetMemoryInfo_v2Func = func() (nvmlapi.Memory_v2, nvmlapi.Return) {
+			return nvmlapi.Memory_v2{Total: info.TotalMemory}, nvmlapi.SUCCESS
+		}
+	}
+	if device.GetMigModeFunc == nil {
+		device.GetMigModeFunc = func() (int, int, nvmlapi.Return) {
+			return nvmlapi.DEVICE_MIG_DISABLE, nvmlapi.DEVICE_MIG_DISABLE, nvmlapi.ERROR_NOT_SUPPORTED
+		}
+	}
 	if device.GetComputeRunningProcessesFunc == nil {
 		device.GetComputeRunningProcessesFunc = func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
 			return nil, nvmlapi.SUCCESS
@@ -171,7 +204,6 @@ func newMultiContainerUtilTest(
 	})
 	gmp := newTestGpuMetricsProvider()
 	mc := NewMetricsCollector(store, cfg, gmp)
-	mc.devices[uuid] = info
 
 	labelsByContainer := make(map[string][]string, len(containers))
 	for cid := range containers {
@@ -470,7 +502,19 @@ func TestExtendedUtilizationBridgeCursorAndTimestampRegression(t *testing.T) {
 
 	// Driver reset / timestamp regression with strict ts > since filtering:
 	// Ring buffer now holds [500_000, 1_000_000] (< 5_000_000).
-	// Tick at 1_000_000 MUST re-prime cursor to 1_000_000 WITHOUT replaying [500_000..1_000_000] startup history!
+	// The rate-limited since=0 regression probe fires on the N-th (slow-tier cadence) consecutive
+	// ERROR_NOT_FOUND poll, re-priming the cursor to 1_000_000 WITHOUT replaying startup history!
+	probeZeroCalls := 0
+	origGetSamples := device.GetSamplesFunc
+	device.GetSamplesFunc = func(
+		st nvmlapi.SamplingType,
+		since uint64,
+	) (nvmlapi.ValueType, []nvmlapi.Sample, nvmlapi.Return) {
+		if since == 0 {
+			probeZeroCalls++
+		}
+		return origGetSamples(st, since)
+	}
 	gpuSamples = []nvmlapi.Sample{
 		{TimeStamp: 500_000, SampleValue: encodeUint32(80)},
 		{TimeStamp: 1_000_000, SampleValue: encodeUint32(80)},
@@ -479,7 +523,17 @@ func TestExtendedUtilizationBridgeCursorAndTimestampRegression(t *testing.T) {
 		{Pid: 101, TimeStamp: 500_000, OfaUtil: 90, JpgUtil: 90},
 		{Pid: 101, TimeStamp: 1_000_000, OfaUtil: 90, JpgUtil: 90},
 	}
+	cadence := int(mc.regressionProbeCadenceTicks())
+	for i := 0; i < cadence-1; i++ {
+		run()
+	}
+	if probeZeroCalls != 0 {
+		t.Fatalf("since=0 regression probes during first %d empty polls = %d, want 0 (throttled)", cadence-1, probeZeroCalls)
+	}
 	run()
+	if probeZeroCalls != 1 {
+		t.Fatalf("since=0 regression probes on %d-th empty poll = %d, want 1", cadence, probeZeroCalls)
+	}
 	if got := mc.extendedUtilizationLastSeenByGpu["GPU-UTIL-1"]; got != 1_000_000 {
 		t.Fatalf("ext cursor after filtered regression = %d, want 1000000", got)
 	}
@@ -551,7 +605,13 @@ func TestProcessUtilizationJitterSharedBracketAndMigMemoization(t *testing.T) {
 	}
 	mc.utilizationLastSeenByGpu["GPU-UTIL-1"] = 1_000_000
 	mc.extendedUtilizationLastSeenByGpu["GPU-UTIL-1"] = 1_000_000
-	mc.deviceStates["GPU-UTIL-1"] = newDeviceState(mc.devices["GPU-UTIL-1"])
+	seededInfo := &model.DeviceInfo{
+		Uuid:        "GPU-UTIL-1",
+		ModelName:   testH100ModelName,
+		TotalMemory: 80 * 1024 * model.MiB,
+	}
+	mc.devices["GPU-UTIL-1"] = seededInfo
+	mc.deviceStates["GPU-UTIL-1"] = newDeviceState(seededInfo)
 	mc.deviceStates["GPU-UTIL-1"].smUtil.lastSeenTs = 1_000_000
 	mc.deviceStates["GPU-UTIL-1"].primed = true
 
@@ -741,5 +801,87 @@ func TestSharedMpsDaemonOnlyOmitsClientZeroesAndPrivateMixedKeepsBoth(t *testing
 	privMem := gatherCounterSeriesByContainer(t, gmpPriv.MemoryUtil)
 	if math.Abs(privMem[cidPrivate]-25.0) > 1e-6 {
 		t.Fatalf("private MPS daemon (20%%) + regular worker (5%%) MemoryUtil = %v, want 25.0", privMem[cidPrivate])
+	}
+}
+
+func TestMigOnToOffRestoresContainerUtilizationWithDeviceMetricsDisabled(t *testing.T) {
+	for _, startMigEnabled := range []bool{true, false} {
+		name := "start_mig_on_then_off"
+		if !startMigEnabled {
+			name = "mig_off_to_on_to_off"
+		}
+		t.Run(name, func(t *testing.T) {
+			const cidA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+			migEnabled := startMigEnabled
+			procUtilCalls := 0
+			simTs := uint64(1_000_000)
+
+			device := &nvmlmock.Device{
+				GetComputeRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+					return []nvmlapi.ProcessInfo{{Pid: 101, UsedGpuMemory: 1024}}, nvmlapi.SUCCESS
+				},
+				GetMigModeFunc: func() (int, int, nvmlapi.Return) {
+					if migEnabled {
+						return nvmlapi.DEVICE_MIG_ENABLE, nvmlapi.DEVICE_MIG_ENABLE, nvmlapi.SUCCESS
+					}
+					return nvmlapi.DEVICE_MIG_DISABLE, nvmlapi.DEVICE_MIG_DISABLE, nvmlapi.SUCCESS
+				},
+				GetSamplesFunc: func(nvmlapi.SamplingType, uint64) (nvmlapi.ValueType, []nvmlapi.Sample, nvmlapi.Return) {
+					return nvmlapi.VALUE_TYPE_UNSIGNED_INT, nil, nvmlapi.ERROR_NOT_SUPPORTED
+				},
+				GetProcessUtilizationFunc: func(uint64) ([]nvmlapi.ProcessUtilizationSample, nvmlapi.Return) {
+					procUtilCalls++
+					if migEnabled {
+						return nil, nvmlapi.ERROR_NOT_SUPPORTED
+					}
+					return []nvmlapi.ProcessUtilizationSample{
+						{Pid: 101, TimeStamp: simTs, SmUtil: 50, MemUtil: 25},
+					}, nvmlapi.SUCCESS
+				},
+			}
+
+			mc, gmp, _ := newMultiContainerUtilTest(t, map[int]string{101: cidA}, device)
+			mc.cfg.CollectDeviceMetrics = false
+
+			run := func(ticks int) {
+				for i := 0; i < ticks; i++ {
+					simTs += 1_000_000
+					mc.collect(
+						func() (int, nvmlapi.Return) { return 1, nvmlapi.SUCCESS },
+						func(int) (nvmlapi.Device, nvmlapi.Return) { return device, nvmlapi.SUCCESS },
+					)
+				}
+			}
+
+			var baselineSm float64
+			if !startMigEnabled {
+				run(3)
+				baselineSm = gatherCounterSeriesByContainer(t, gmp.SmUtil)[cidA]
+				if baselineSm <= 0 {
+					t.Fatalf("pre-MIG container SmUtil = %v, want > 0", baselineSm)
+				}
+				migEnabled = true
+			}
+
+			// Run 10 ticks with MIG enabled: procUtilUnsupported is memoized after the first MIG poll.
+			run(10)
+			callsWhileMigOn := procUtilCalls
+			run(5)
+			if procUtilCalls != callsWhileMigOn {
+				t.Fatalf("GetProcessUtilization calls while MIG remains enabled = %d, want %d", procUtilCalls, callsWhileMigOn)
+			}
+
+			// Turn MIG off with COLLECT_DEVICE_METRICS=false: slow-tier MIG check MUST invalidate
+			// procUtilUnsupported and restore container utilization within one slow-tier cycle!
+			migEnabled = false
+			run(6)
+			if procUtilCalls <= callsWhileMigOn {
+				t.Fatalf("GetProcessUtilization was never called after MIG turned off with COLLECT_DEVICE_METRICS=false")
+			}
+			gotSm := gatherCounterSeriesByContainer(t, gmp.SmUtil)[cidA]
+			if gotSm <= baselineSm {
+				t.Fatalf("post-MIG container SmUtil = %v, want > %v", gotSm, baselineSm)
+			}
+		})
 	}
 }

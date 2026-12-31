@@ -300,6 +300,18 @@ func TestCollectReportsCapacityAndCompleteContainerMemory(t *testing.T) {
 		GetUUIDFunc: func() (string, nvmlapi.Return) {
 			return uuid, nvmlapi.SUCCESS
 		},
+		GetNameFunc: func() (string, nvmlapi.Return) {
+			return info.ModelName, nvmlapi.SUCCESS
+		},
+		GetAccountingModeFunc: func() (nvmlapi.EnableState, nvmlapi.Return) {
+			return nvmlapi.FEATURE_ENABLED, nvmlapi.SUCCESS
+		},
+		GetMemoryInfo_v2Func: func() (nvmlapi.Memory_v2, nvmlapi.Return) {
+			return nvmlapi.Memory_v2{Total: info.TotalMemory}, nvmlapi.SUCCESS
+		},
+		GetMigModeFunc: func() (int, int, nvmlapi.Return) {
+			return nvmlapi.DEVICE_MIG_DISABLE, nvmlapi.DEVICE_MIG_DISABLE, nvmlapi.ERROR_NOT_SUPPORTED
+		},
 		GetComputeRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
 			return processes, nvmlapi.SUCCESS
 		},
@@ -338,7 +350,6 @@ func TestCollectReportsCapacityAndCompleteContainerMemory(t *testing.T) {
 	})
 	gmp := newTestGpuMetricsProvider()
 	mc := NewMetricsCollector(store, cfg, gmp)
-	mc.devices[uuid] = info
 	collect := func(count int, countStatus, handleStatus nvmlapi.Return) {
 		t.Helper()
 		mc.collect(
@@ -446,6 +457,7 @@ func TestCollectReportsCapacityAndCompleteContainerMemory(t *testing.T) {
 	assertGauges(gmp.MemoryBytes, 0)
 	assertGauges(gmp.MemoryFootprint, 0)
 	collect(0, nvmlapi.ERROR_UNKNOWN, nvmlapi.SUCCESS)
+	assertDeviceMemoryTotal()
 	collect(1, nvmlapi.SUCCESS, nvmlapi.ERROR_UNKNOWN)
 	assertDeviceMemoryTotal(float64(info.TotalMemory))
 	collect(1, nvmlapi.SUCCESS, nvmlapi.ERROR_GPU_IS_LOST)
@@ -504,13 +516,17 @@ func TestReportMetricsSetsGaugesAndCounters(t *testing.T) {
 				ProtectedMemoryBytes:     8,
 				ProtectedMemorySampled:   true,
 				SmUtil:                   4,
+				SmUtilKnown:              true,
 				MemUtil:                  5,
+				MemUtilKnown:             true,
 				EncUtil:                  6,
+				EncUtilKnown:             true,
 				DecUtil:                  7,
-				UtilSampled:              true,
+				DecUtilKnown:             true,
 				OfaUtil:                  8,
+				OfaUtilKnown:             true,
 				JpgUtil:                  9,
-				ExtUtilSampled:           true,
+				JpgUtilKnown:             true,
 				AccountingSampled:        true,
 				AccountingGpuUtil:        10,
 				AccountingMemUtil:        11,
@@ -751,6 +767,26 @@ func newTestProcCollector(
 	device.GetUUIDFunc = func() (string, nvmlapi.Return) {
 		return uuid, nvmlapi.SUCCESS
 	}
+	if device.GetNameFunc == nil {
+		device.GetNameFunc = func() (string, nvmlapi.Return) {
+			return info.ModelName, nvmlapi.SUCCESS
+		}
+	}
+	if device.GetAccountingModeFunc == nil {
+		device.GetAccountingModeFunc = func() (nvmlapi.EnableState, nvmlapi.Return) {
+			return nvmlapi.FEATURE_ENABLED, nvmlapi.SUCCESS
+		}
+	}
+	if device.GetMemoryInfo_v2Func == nil {
+		device.GetMemoryInfo_v2Func = func() (nvmlapi.Memory_v2, nvmlapi.Return) {
+			return nvmlapi.Memory_v2{Total: info.TotalMemory}, nvmlapi.SUCCESS
+		}
+	}
+	if device.GetMigModeFunc == nil {
+		device.GetMigModeFunc = func() (int, int, nvmlapi.Return) {
+			return nvmlapi.DEVICE_MIG_DISABLE, nvmlapi.DEVICE_MIG_DISABLE, nvmlapi.ERROR_NOT_SUPPORTED
+		}
+	}
 	if device.GetSamplesFunc == nil {
 		device.GetSamplesFunc = func(nvmlapi.SamplingType, uint64) (nvmlapi.ValueType, []nvmlapi.Sample, nvmlapi.Return) {
 			return nvmlapi.VALUE_TYPE_UNSIGNED_INT, nil, nvmlapi.ERROR_NOT_SUPPORTED
@@ -773,7 +809,6 @@ func newTestProcCollector(
 	})
 	gmp := newTestGpuMetricsProvider()
 	mc := NewMetricsCollector(store, cfg, gmp)
-	mc.devices[uuid] = info
 	return mc, gmp
 }
 

@@ -20,14 +20,20 @@ import (
 )
 
 const (
-	pidCachePruneCadenceTicks = uint64(64)
-	pidCacheMaxIdlePolls      = uint64(64)
-	pidCacheImmediatePruneCap = 256
-	defaultHandleErrLogWindow = 10 * time.Second
+	pidCachePruneCadenceTicks        = uint64(64)
+	pidCacheMaxIdlePolls             = uint64(64)
+	pidCacheImmediatePruneCap        = 256
+	defaultHandleErrLogWindow        = 10 * time.Second
+	minMaxConsecutiveCountFailures   = uint64(30)
+	consecutiveCountFailuresSlowMult = uint64(3)
 )
 
+type lookupErrKey struct {
+	index int
+	op    string
+}
+
 type handleErrorLogState struct {
-	op      string
 	lastRet nvml.Return
 	lastLog time.Time
 }
@@ -44,7 +50,13 @@ type MetricsCollector struct {
 	cfg                              *config.Config
 	devices                          map[string]*model.DeviceInfo
 	deviceStates                     map[string]*deviceState
-	handleErrLog                     map[int]handleErrorLogState
+	lookupErrLog                     map[lookupErrKey]handleErrorLogState
+	countFailed                      bool
+	countFailedAt                    time.Time
+	consecutiveCountFailures         uint64
+	lastCountErrRet                  nvml.Return
+	uninitRecoveryAttempted          bool
+	nvmlReinitFn                     func() nvml.Return
 	reportedMemory                   map[uint64][]string
 	reportedProtectedMemory          map[uint64][]string
 	utilizationLastSeenByGpu         map[string]uint64
@@ -58,6 +70,7 @@ type MetricsCollector struct {
 	systemDriverVersionFn            func() (string, nvml.Return)
 	systemCudaDriverVersionFn        func() (int, nvml.Return)
 	systemConfComputeStateFn         func() (nvml.ConfComputeSystemState, nvml.Return)
+	systemConfComputeSettingsFn      func() (nvml.SystemConfComputeSettings, nvml.Return)
 	ccStateProbed                    bool
 	ccDisabled                       bool
 	getTemperatureVFn                func(nvml.Device) (nvml.Temperature, nvml.Return)
@@ -84,7 +97,8 @@ func NewMetricsCollector(
 		cfg:                              cfg,
 		devices:                          make(map[string]*model.DeviceInfo),
 		deviceStates:                     make(map[string]*deviceState),
-		handleErrLog:                     make(map[int]handleErrorLogState),
+		lookupErrLog:                     make(map[lookupErrKey]handleErrorLogState),
+		nvmlReinitFn:                     func() nvml.Return { _ = nvml.Shutdown(); return nvml.Init() },
 		utilizationLastSeenByGpu:         make(map[string]uint64),
 		extendedUtilizationLastSeenByGpu: make(map[string]uint64),
 		defaultUtilSampleInterval:        pollIntervalSeconds,
@@ -139,8 +153,37 @@ func (mc *MetricsCollector) Run(ctx context.Context) (err error) {
 			pollStart := mc.now()
 			mc.collect(nvml.DeviceGetCount, nvml.DeviceGetHandleByIndex)
 			mc.recordPollDuration(mc.now().Sub(pollStart))
+			if err = mc.checkFatalCollectorHealth(); err != nil {
+				return
+			}
 		}
 	}
+}
+
+func (mc *MetricsCollector) maxConsecutiveCountFailures() uint64 {
+	return max(minMaxConsecutiveCountFailures, consecutiveCountFailuresSlowMult*mc.slowPollTicks())
+}
+
+func (mc *MetricsCollector) checkFatalCollectorHealth() error {
+	if mc.consecutiveCountFailures < mc.maxConsecutiveCountFailures() {
+		return nil
+	}
+	if mc.lastCountErrRet == nvml.ERROR_UNINITIALIZED && !mc.uninitRecoveryAttempted && mc.nvmlReinitFn != nil {
+		mc.uninitRecoveryAttempted = true
+		if ret := mc.nvmlReinitFn(); ret == nvml.SUCCESS {
+			log.Printf(
+				"nvml: re-initialized NVML session after %d consecutive ERROR_UNINITIALIZED count failures",
+				mc.consecutiveCountFailures,
+			)
+			mc.consecutiveCountFailures = 0
+			return nil
+		}
+	}
+	return fmt.Errorf(
+		"nvml: get device count failed %d consecutive times (last error: %s); exiting for recovery",
+		mc.consecutiveCountFailures,
+		nvml.ErrorString(mc.lastCountErrRet),
+	)
 }
 
 func (mc *MetricsCollector) recordPollDuration(d time.Duration) {
@@ -162,19 +205,7 @@ func (mc *MetricsCollector) recordPollDuration(d time.Duration) {
 	}
 }
 
-func (mc *MetricsCollector) logHandleErrorRateLimited(index int, ret nvml.Return) {
-	mc.logLookupErrorRateLimited(index, "handle", ret, "nvml: get device handle for index %d failed: %s")
-}
-
-func (mc *MetricsCollector) logUuidErrorRateLimited(index int, ret nvml.Return) {
-	mc.logLookupErrorRateLimited(index, "uuid", ret, "nvml: get uuid for device index %d failed: %s")
-}
-
-func (mc *MetricsCollector) logLookupErrorRateLimited(index int, op string, ret nvml.Return, format string) {
-	if mc.handleErrLog == nil {
-		mc.handleErrLog = make(map[int]handleErrorLogState)
-	}
-	now := mc.now()
+func (mc *MetricsCollector) errorLogWindow() time.Duration {
 	window := defaultHandleErrLogWindow
 	if mc.cfg != nil {
 		if mc.cfg.ScrapeInterval > window {
@@ -184,9 +215,52 @@ func (mc *MetricsCollector) logLookupErrorRateLimited(index int, op string, ret 
 			window = d
 		}
 	}
-	prev, exists := mc.handleErrLog[index]
-	if !exists || prev.op != op || prev.lastRet != ret || now.Sub(prev.lastLog) >= window {
-		mc.handleErrLog[index] = handleErrorLogState{op: op, lastRet: ret, lastLog: now}
+	return window
+}
+
+func (mc *MetricsCollector) shouldEmitLookupErrorLog(index int, op string, ret nvml.Return) bool {
+	if mc.lookupErrLog == nil {
+		mc.lookupErrLog = make(map[lookupErrKey]handleErrorLogState)
+	}
+	now := mc.now()
+	window := mc.errorLogWindow()
+	key := lookupErrKey{index: index, op: op}
+	prev, exists := mc.lookupErrLog[key]
+	if !exists || prev.lastRet != ret || now.Sub(prev.lastLog) >= window {
+		mc.lookupErrLog[key] = handleErrorLogState{lastRet: ret, lastLog: now}
+		return true
+	}
+	return false
+}
+
+func (mc *MetricsCollector) clearLookupErrorLog(index int, op string) {
+	if mc.lookupErrLog != nil {
+		delete(mc.lookupErrLog, lookupErrKey{index: index, op: op})
+	}
+}
+
+func (mc *MetricsCollector) logCountErrorRateLimited(ret nvml.Return) {
+	if mc.shouldEmitLookupErrorLog(-1, "count", ret) {
+		log.Printf("nvml: get device count failed: %s", nvml.ErrorString(ret))
+	}
+}
+
+func (mc *MetricsCollector) logHandleErrorRateLimited(index int, ret nvml.Return) {
+	mc.logLookupErrorRateLimited(index, "handle", ret, "nvml: get device handle for index %d failed: %s")
+}
+
+func (mc *MetricsCollector) logUuidErrorRateLimited(index int, ret nvml.Return) {
+	mc.logLookupErrorRateLimited(index, "uuid", ret, "nvml: get uuid for device index %d failed: %s")
+}
+
+func (mc *MetricsCollector) logNameErrorRateLimited(index int, uuid string, ret nvml.Return) {
+	if mc.shouldEmitLookupErrorLog(index, "name", ret) {
+		log.Printf("nvml: get model name for device %s (index %d) failed: %s", uuid, index, nvml.ErrorString(ret))
+	}
+}
+
+func (mc *MetricsCollector) logLookupErrorRateLimited(index int, op string, ret nvml.Return, format string) {
+	if mc.shouldEmitLookupErrorLog(index, op, ret) {
 		log.Printf(format, index, nvml.ErrorString(ret))
 	}
 }
@@ -217,10 +291,10 @@ func (mc *MetricsCollector) collect(
 
 	deviceCount, ret := getDeviceCount()
 	if ret != nvml.SUCCESS {
-		log.Printf("nvml: get device count failed: %s", nvml.ErrorString(ret))
-		mc.reportMetrics(nil)
+		mc.handleDeviceCountFailure(ret)
 		return
 	}
+	mc.clearDeviceCountFailure()
 
 	mc.ensureSystemVersions()
 
@@ -240,6 +314,7 @@ func (mc *MetricsCollector) collect(
 			enumerationComplete = false
 			continue
 		}
+		mc.clearLookupErrorLog(i, "handle")
 		uuid, ret := device.GetUUID()
 		if ret != nvml.SUCCESS || uuid == value.Empty {
 			mc.logUuidErrorRateLimited(i, ret)
@@ -251,7 +326,7 @@ func (mc *MetricsCollector) collect(
 			enumerationComplete = false
 			continue
 		}
-		delete(mc.handleErrLog, i)
+		mc.clearLookupErrorLog(i, "uuid")
 		seen[uuid] = true
 
 		state := mc.resolveDeviceState(i, device, uuid)
@@ -358,28 +433,46 @@ func (mc *MetricsCollector) removeDeviceStateAndRetainXid(uuid, modelName string
 	}
 }
 
+func (mc *MetricsCollector) handleDeviceCountFailure(ret nvml.Return) {
+	if !mc.countFailed {
+		mc.countFailed = true
+		mc.countFailedAt = mc.now()
+	}
+	mc.consecutiveCountFailures++
+	mc.lastCountErrRet = ret
+	mc.logCountErrorRateLimited(ret)
+	for _, st := range mc.deviceStates {
+		if st != nil {
+			st.slowSnapshot = deviceSlowTelemetry{}
+			st.primed = false
+		}
+	}
+	mc.publishDeviceSnapshot()
+	mc.reportMetrics(nil)
+	mc.tickCount++
+}
+
+func (mc *MetricsCollector) clearDeviceCountFailure() {
+	mc.countFailed = false
+	mc.countFailedAt = time.Time{}
+	mc.consecutiveCountFailures = 0
+	mc.lastCountErrRet = nvml.SUCCESS
+	mc.uninitRecoveryAttempted = false
+	mc.clearLookupErrorLog(-1, "count")
+}
+
 func (mc *MetricsCollector) expireSlowTelemetryForIndex(index int) {
 	for _, st := range mc.deviceStates {
 		if st == nil || st.info == nil || st.info.Index != index {
 			continue
 		}
-		st.slowSnapshot = deviceSlowTelemetry{}
+		st.markInvalidated(mc)
 		st.primed = false
 	}
 }
 
 func (mc *MetricsCollector) resolveDeviceState(index int, device nvml.Device, uuid string) *deviceState {
-	state, ok := mc.deviceStates[uuid]
-	if !ok {
-		if info, exists := mc.devices[uuid]; exists && info != nil {
-			info.Index = index
-			state = newDeviceState(info)
-			state.syntheticCapacity = info.TotalMemory > 0
-			state.procUtilCursor.lastSeenTs = mc.utilizationLastSeenByGpu[uuid]
-			state.extProcUtilCursor.lastSeenTs = mc.extendedUtilizationLastSeenByGpu[uuid]
-			mc.deviceStates[uuid] = state
-		}
-	}
+	state := mc.deviceStates[uuid]
 	var prev *deviceState
 	if state != nil {
 		// Anti-thrash backoff: while a non-MIG/non-index-shifted device remains in reset-required state,
@@ -390,18 +483,19 @@ func (mc *MetricsCollector) resolveDeviceState(index int, device nvml.Device, uu
 		}
 		slowTick := mc.shouldRunSlowTier(state, index)
 		if mc.checkDeviceStateValid(index, device, state, slowTick) {
+			state.markSeen(mc.tickCount)
 			return state
 		}
 		// Invalidate cached handles/capabilities on reset, MIG mode change, or index change
 		// while preserving monotonic device counters and log rate-limit flags via carryOverFrom.
+		// Keep prev in mc.deviceStates[uuid] until discoverDevice succeeds so a transient GetName
+		// error never drops accumulated counters.
 		prev = state
 		if state.invalidated {
 			delete(mc.utilizationLastSeenByGpu, uuid)
 			delete(mc.extendedUtilizationLastSeenByGpu, uuid)
 		}
 		state.gpm.freeSamples()
-		delete(mc.deviceStates, uuid)
-		delete(mc.devices, uuid)
 		if mc.bridge != nil {
 			mc.bridge.InvalidateHandle(uuid)
 		}
@@ -409,7 +503,13 @@ func (mc *MetricsCollector) resolveDeviceState(index int, device nvml.Device, uu
 
 	discovered, ok := mc.discoverDevice(index, device, uuid, prev)
 	if !ok {
+		if prev != nil {
+			prev.info.Index = index
+		}
 		return nil
+	}
+	if !discovered.invalidated {
+		discovered.markSeen(mc.tickCount)
 	}
 	mc.devices[uuid] = discovered.info
 	mc.deviceStates[uuid] = discovered
@@ -472,7 +572,7 @@ func (mc *MetricsCollector) collectDevice(
 			mpsClientPids[pid] = mem
 		}
 	}
-	idleKnownContainers := mc.collectIdleKnownContainers(
+	idleKnownContainers, intraContainerMps := mc.collectIdleKnownContainers(
 		regularScan,
 		protectedScan,
 		mpsClientPids,
@@ -534,6 +634,7 @@ func (mc *MetricsCollector) collectDevice(
 		soleMpsOwner,
 		mpsClientPids,
 		idleKnownContainers,
+		intraContainerMps,
 	)
 }
 
@@ -544,8 +645,9 @@ func (mc *MetricsCollector) collectIdleKnownContainers(
 	mpsActiveOnGpu bool,
 	soleMpsOwner *model.GpuContainerKey,
 	pidCache map[uint32]resolvedPid,
-) map[model.GpuContainerKey]bool {
-	idleKnown := make(map[model.GpuContainerKey]bool)
+) (idleKnown, intraContainerMps map[model.GpuContainerKey]bool) {
+	idleKnown = make(map[model.GpuContainerKey]bool)
+	intraContainerMps = make(map[model.GpuContainerKey]bool)
 	recordNonMps := func(nonMps map[uint32]uint64) {
 		for pid := range nonMps {
 			if _, isMps := mpsClientPids[pid]; isMps {
@@ -560,6 +662,7 @@ func (mc *MetricsCollector) collectIdleKnownContainers(
 				// absence of daemon+client utilization records means the container was genuinely 0% idle.
 				if soleMpsOwner != nil && *res.gck == *soleMpsOwner {
 					idleKnown[*res.gck] = true
+					intraContainerMps[*res.gck] = true
 				}
 				continue
 			}
@@ -571,7 +674,7 @@ func (mc *MetricsCollector) collectIdleKnownContainers(
 	}
 	recordNonMps(regularScan.nonMpsByPid)
 	recordNonMps(protectedScan.nonMpsByPid)
-	return idleKnown
+	return idleKnown, intraContainerMps
 }
 
 func (mc *MetricsCollector) soleMpsClientOwner(
@@ -630,6 +733,7 @@ func (mc *MetricsCollector) collectUtilization(
 	soleMpsOwner *model.GpuContainerKey,
 	mpsClientPids map[uint32]uint64,
 	idleKnownContainers map[model.GpuContainerKey]bool,
+	intraContainerMps map[model.GpuContainerKey]bool,
 ) sharedGpuSamples {
 	res := mc.readUnifiedProcessUtilization(uuid, device, state)
 	if len(res.procByPid) > 0 {
@@ -664,6 +768,17 @@ func (mc *MetricsCollector) collectUtilization(
 			res.extWindowSec,
 		)
 	}
+
+	mc.invalidateUnattributableMpsContainers(
+		uuid,
+		currentMetrics,
+		mpsClientPids,
+		intraContainerMps,
+		res.procByPid,
+		res.extByPid,
+		idleKnownContainers,
+		pidCache,
+	)
 
 	if res.procSampled || res.extSampled {
 		for gck := range idleKnownContainers {
@@ -700,6 +815,44 @@ func (mc *MetricsCollector) collectUtilization(
 		}
 	}
 	return res.sharedSm
+}
+
+// invalidateUnattributableMpsContainers prevents inventing 0% (or undercounted partial)
+// container utilization when a container owns a shared-MPS client PID whose share of a
+// shared nvidia-cuda-mps-server daemon cannot be attributed, even if the same container
+// also runs an idle or active regular CUDA process.
+func (mc *MetricsCollector) invalidateUnattributableMpsContainers(
+	uuid string,
+	currentMetrics map[model.GpuContainerKey]map[string]*model.GpuContainerMetrics,
+	mpsClientPids map[uint32]uint64,
+	intraContainerMps map[model.GpuContainerKey]bool,
+	procByPid map[uint32]nvml.ProcessUtilizationSample,
+	extByPid map[uint32]nvml.ProcessUtilizationInfo_v1,
+	idleKnownContainers map[model.GpuContainerKey]bool,
+	pidCache map[uint32]resolvedPid,
+) {
+	for pid := range mpsClientPids {
+		resClient := mc.resolvePidCached(pid, pidCache)
+		if !resClient.ok || resClient.gck == nil {
+			continue
+		}
+		gck := *resClient.gck
+		if intraContainerMps[gck] {
+			continue
+		}
+		gm := mc.getOrCreateGpuMetricsForKey(currentMetrics, uuid, resClient.gck)
+		if _, directProc := procByPid[pid]; !directProc {
+			delete(idleKnownContainers, gck)
+			gm.SmUtilInvalid = true
+			gm.MemUtilInvalid = true
+			gm.EncUtilInvalid = true
+			gm.DecUtilInvalid = true
+		}
+		if _, directExt := extByPid[pid]; !directExt {
+			gm.OfaUtilInvalid = true
+			gm.JpgUtilInvalid = true
+		}
+	}
 }
 
 func addRunningProcessMemory(processMemory map[uint32]uint64, processes []nvml.ProcessInfo) {
@@ -880,12 +1033,12 @@ func (mc *MetricsCollector) reportUtilizationMetrics(
 	if mc.cfg != nil && mc.cfg.ReportZeroMediaUtilization {
 		mediaUtilCond = nil
 	}
-	smKnown := (perDeviceMetrics.SmUtilKnown || perDeviceMetrics.UtilSampled) && !perDeviceMetrics.SmUtilInvalid
-	memKnown := (perDeviceMetrics.MemUtilKnown || perDeviceMetrics.UtilSampled) && !perDeviceMetrics.MemUtilInvalid
-	encKnown := (perDeviceMetrics.EncUtilKnown || perDeviceMetrics.UtilSampled) && !perDeviceMetrics.EncUtilInvalid
-	decKnown := (perDeviceMetrics.DecUtilKnown || perDeviceMetrics.UtilSampled) && !perDeviceMetrics.DecUtilInvalid
-	ofaKnown := (perDeviceMetrics.OfaUtilKnown || perDeviceMetrics.ExtUtilSampled) && !perDeviceMetrics.OfaUtilInvalid
-	jpgKnown := (perDeviceMetrics.JpgUtilKnown || perDeviceMetrics.ExtUtilSampled) && !perDeviceMetrics.JpgUtilInvalid
+	smKnown := perDeviceMetrics.SmUtilKnown && !perDeviceMetrics.SmUtilInvalid
+	memKnown := perDeviceMetrics.MemUtilKnown && !perDeviceMetrics.MemUtilInvalid
+	encKnown := perDeviceMetrics.EncUtilKnown && !perDeviceMetrics.EncUtilInvalid
+	decKnown := perDeviceMetrics.DecUtilKnown && !perDeviceMetrics.DecUtilInvalid
+	ofaKnown := perDeviceMetrics.OfaUtilKnown && !perDeviceMetrics.OfaUtilInvalid
+	jpgKnown := perDeviceMetrics.JpgUtilKnown && !perDeviceMetrics.JpgUtilInvalid
 
 	if smKnown {
 		prometheus.AddValue(mc.gmp.SmUtil, perDeviceLabels, perDeviceMetrics.SmUtil)

@@ -11,7 +11,10 @@ import (
 	"github.com/densify-dev/gpu-process-exporter/pkg/process"
 )
 
-const nvmlCcSystemFeatureDisabled = uint32(0)
+const (
+	nvmlCcSystemFeatureDisabled  = uint32(0)
+	nvmlCcSystemMultiGpuModeNone = uint32(0)
+)
 
 type processMemoryScan struct {
 	nonMpsByPid map[uint32]uint64
@@ -34,15 +37,42 @@ func (mc *MetricsCollector) isConfComputeDisabled() bool {
 		ccState, ret = mc.bridge.GetSystemConfComputeState()
 	}
 	if ret == nvml.SUCCESS {
-		mc.ccStateProbed = true
-		mc.ccDisabled = ccState.CcFeature == nvmlCcSystemFeatureDisabled
-		return mc.ccDisabled
+		if ccState.CcFeature != nvmlCcSystemFeatureDisabled {
+			mc.ccStateProbed = true
+			mc.ccDisabled = false
+			return false
+		}
+		// Also check nvmlSystemGetConfComputeSettings.multiGpuMode (PROTECTED_PCIE / NVLE)
+		// when supported so multi-GPU protected transport never skips protected-memory queries.
+		settings, sRet := mc.queryConfComputeSettings()
+		if sRet == nvml.SUCCESS {
+			mc.ccStateProbed = true
+			mc.ccDisabled = settings.CcFeature == nvmlCcSystemFeatureDisabled &&
+				settings.MultiGpuMode == nvmlCcSystemMultiGpuModeNone
+			return mc.ccDisabled
+		}
+		if isMetricUnsupportedError(sRet) {
+			mc.ccStateProbed = true
+			mc.ccDisabled = true
+			return true
+		}
+		return false
 	}
 	if isPermanentUnsupported(ret) {
 		mc.ccStateProbed = true
 		mc.ccDisabled = false
 	}
 	return false
+}
+
+func (mc *MetricsCollector) queryConfComputeSettings() (nvml.SystemConfComputeSettings, nvml.Return) {
+	if mc.systemConfComputeSettingsFn != nil {
+		return mc.systemConfComputeSettingsFn()
+	}
+	if mc.bridge != nil {
+		return mc.bridge.GetSystemConfComputeSettings()
+	}
+	return nvml.SystemConfComputeSettings{}, nvml.ERROR_FUNCTION_NOT_FOUND
 }
 
 func (s *processMemoryScan) hasMpsClients() bool {

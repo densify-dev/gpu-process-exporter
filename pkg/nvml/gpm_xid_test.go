@@ -1180,3 +1180,205 @@ nvmlReturn_t nvmlDeviceGetRunningProcessDetailList(nvmlDevice_t dev, detail_list
 	b.StopTimer()
 	mc.cleanup()
 }
+
+func TestTransientGpmSupportAndXidEventSetErrorsRecoverCleanly(t *testing.T) {
+	t.Run("transient_gpm_query_error_retries_and_recovers", testTransientGpmSupportErrorRecovers)
+	t.Run("xid_register_not_supported_memoized_and_unknown_frees_set", testXidRegisterErrorHandling)
+	t.Run("xid_wait_unknown_logs_and_rebuilds_event_set", testXidWaitUnknownRebuildsEventSet)
+}
+
+func testTransientGpmSupportErrorRecovers(t *testing.T) {
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	cfg := &config.Config{
+		NodeName:                  testNodeNameNVML,
+		HostProcMountPoint:        t.TempDir(),
+		DriverPollInterval:        time.Second,
+		DeviceMetricsPollInterval: time.Second,
+		CollectDeviceMetrics:      true,
+		CollectGpmMetrics:         true,
+	}
+	dev := newBaseMockDevice("GPU-GPM-RETRY", "NVIDIA H100")
+	supportCalls := 0
+	dev.GpmQueryDeviceSupportFunc = func() (nvmlapi.GpmSupport, nvmlapi.Return) {
+		supportCalls++
+		if supportCalls <= 2 {
+			return nvmlapi.GpmSupport{}, nvmlapi.ERROR_UNKNOWN
+		}
+		return nvmlapi.GpmSupport{IsSupportedDevice: 1}, nvmlapi.SUCCESS
+	}
+	dev.GpmSampleGetFunc = func(nvmlapi.GpmSample) nvmlapi.Return { return nvmlapi.SUCCESS }
+
+	mc, gmp := newDeviceTestCollector(cfg)
+	now := time.Unix(1700000000, 0).UTC()
+	mc.nowFn = func() time.Time { return now }
+	mc.gpmSampleAllocFn = func() (nvmlapi.GpmSample, nvmlapi.Return) {
+		return &nvmlmock.GpmSample{FreeFunc: func() nvmlapi.Return { return nvmlapi.SUCCESS }}, nvmlapi.SUCCESS
+	}
+	mc.gpmMetricsGetFn = func(m *nvmlapi.GpmMetricsGetType) nvmlapi.Return {
+		for i := uint32(0); i < m.NumMetrics; i++ {
+			m.Metrics[i].NvmlReturn = uint32(nvmlapi.SUCCESS)
+			m.Metrics[i].Value = 50
+		}
+		return nvmlapi.SUCCESS
+	}
+
+	for i := 0; i < 5; i++ {
+		mc.collect(
+			func() (int, nvmlapi.Return) { return 1, nvmlapi.SUCCESS },
+			func(int) (nvmlapi.Device, nvmlapi.Return) { return dev, nvmlapi.SUCCESS },
+		)
+		now = now.Add(time.Second)
+	}
+	if supportCalls != 3 {
+		t.Fatalf("GpmQueryDeviceSupport calls = %d, want 3 (2 transient retries + 1 success)", supportCalls)
+	}
+	families := gatherDeviceFamilies(t, gmp.DeviceCollector)
+	if got, ok := metricSingleValue(t, families, gpuprom.MetricDeviceTensorActiveName); !ok || got <= 0 {
+		t.Fatalf("GPM tensor_active after transient support recovery = %v (ok=%v), want > 0", got, ok)
+	}
+}
+
+func testXidRegisterErrorHandling(t *testing.T) {
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	cfg := &config.Config{
+		NodeName:                  testNodeNameNVML,
+		HostProcMountPoint:        t.TempDir(),
+		DriverPollInterval:        time.Second,
+		DeviceMetricsPollInterval: 5 * time.Second,
+		CollectDeviceMetrics:      true,
+	}
+	devUnsupported := newBaseMockDevice("GPU-XID-UNSUP", "NVIDIA T4")
+	unsupRegCalls := 0
+	devUnsupported.RegisterEventsFunc = func(uint64, nvmlapi.EventSet) nvmlapi.Return {
+		unsupRegCalls++
+		return nvmlapi.ERROR_NOT_SUPPORTED
+	}
+
+	devFlaky := newBaseMockDevice("GPU-XID-FLAKY", "NVIDIA H100")
+	flakyRegCalls := 0
+	devFlaky.RegisterEventsFunc = func(uint64, nvmlapi.EventSet) nvmlapi.Return {
+		flakyRegCalls++
+		if flakyRegCalls == 1 {
+			return nvmlapi.ERROR_UNKNOWN
+		}
+		return nvmlapi.SUCCESS
+	}
+
+	mc, gmp := newDeviceTestCollector(cfg)
+	setCreates, setFrees, waitOnFreedSet := 0, 0, 0
+	emitXid := false
+	mc.eventSetCreateFn = func() (nvmlapi.EventSet, nvmlapi.Return) {
+		setCreates++
+		freed := false
+		return &nvmlmock.EventSet{
+			FreeFunc: func() nvmlapi.Return {
+				freed = true
+				setFrees++
+				return nvmlapi.SUCCESS
+			},
+			WaitFunc: func(uint32) (nvmlapi.EventData, nvmlapi.Return) {
+				if freed {
+					waitOnFreedSet++
+				}
+				if emitXid {
+					emitXid = false
+					return nvmlapi.EventData{
+						Device:    devFlaky,
+						EventType: nvmlapi.EventTypeXidCriticalError,
+						EventData: 48,
+					}, nvmlapi.SUCCESS
+				}
+				return nvmlapi.EventData{}, nvmlapi.ERROR_TIMEOUT
+			},
+		}, nvmlapi.SUCCESS
+	}
+
+	devs := []nvmlapi.Device{devUnsupported, devFlaky}
+	for i := 0; i < 10; i++ {
+		if i == 2 {
+			emitXid = true
+		}
+		mc.collect(
+			func() (int, nvmlapi.Return) { return len(devs), nvmlapi.SUCCESS },
+			func(idx int) (nvmlapi.Device, nvmlapi.Return) { return devs[idx], nvmlapi.SUCCESS },
+		)
+	}
+	if unsupRegCalls != 1 {
+		t.Fatalf("RegisterEvents calls on ERROR_NOT_SUPPORTED device = %d, want 1 (memoized)", unsupRegCalls)
+	}
+	if setFrees != 1 || setCreates != 2 || waitOnFreedSet != 0 {
+		t.Fatalf("after RegisterEvents ERROR_UNKNOWN: creates=%d frees=%d waitOnFreed=%d, want 2/1/0",
+			setCreates, setFrees, waitOnFreedSet)
+	}
+	families := gatherDeviceFamilies(t, gmp.DeviceCollector)
+	if got, ok := metricSingleValue(t, families, gpuprom.MetricDeviceXidErrorsTotalName); !ok || got != 1 {
+		t.Fatalf("XID counter after EventSet rebuild = %v (ok=%v), want 1", got, ok)
+	}
+}
+
+func testXidWaitUnknownRebuildsEventSet(t *testing.T) {
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	cfg := &config.Config{
+		NodeName:                  testNodeNameNVML,
+		HostProcMountPoint:        t.TempDir(),
+		DriverPollInterval:        time.Second,
+		DeviceMetricsPollInterval: 5 * time.Second,
+		CollectDeviceMetrics:      true,
+	}
+	dev := newBaseMockDevice("GPU-XID-WAIT", "NVIDIA H100")
+	dev.RegisterEventsFunc = func(uint64, nvmlapi.EventSet) nvmlapi.Return { return nvmlapi.SUCCESS }
+
+	mc, gmp := newDeviceTestCollector(cfg)
+	setIdx := 0
+	emitted := false
+	mc.eventSetCreateFn = func() (nvmlapi.EventSet, nvmlapi.Return) {
+		setIdx++
+		myIdx := setIdx
+		return &nvmlmock.EventSet{
+			FreeFunc: func() nvmlapi.Return { return nvmlapi.SUCCESS },
+			WaitFunc: func(uint32) (nvmlapi.EventData, nvmlapi.Return) {
+				if myIdx == 1 {
+					return nvmlapi.EventData{}, nvmlapi.ERROR_UNKNOWN
+				}
+				if !emitted {
+					emitted = true
+					return nvmlapi.EventData{
+						Device:    dev,
+						EventType: nvmlapi.EventTypeXidCriticalError,
+						EventData: 79,
+					}, nvmlapi.SUCCESS
+				}
+				return nvmlapi.EventData{}, nvmlapi.ERROR_TIMEOUT
+			},
+		}, nvmlapi.SUCCESS
+	}
+
+	for i := 0; i < 3; i++ {
+		mc.collect(
+			func() (int, nvmlapi.Return) { return 1, nvmlapi.SUCCESS },
+			func(int) (nvmlapi.Device, nvmlapi.Return) { return dev, nvmlapi.SUCCESS },
+		)
+	}
+	if setIdx != 2 {
+		t.Fatalf("EventSet creations after Wait ERROR_UNKNOWN = %d, want 2", setIdx)
+	}
+	if !strings.Contains(logBuf.String(), "xid event set reported ERROR_UNKNOWN during wait") {
+		t.Fatalf("expected rate-limited rebuild log for Wait ERROR_UNKNOWN, got:\n%s", logBuf.String())
+	}
+	families := gatherDeviceFamilies(t, gmp.DeviceCollector)
+	if got, ok := metricSingleValue(t, families, gpuprom.MetricDeviceXidErrorsTotalName); !ok || got != 1 {
+		t.Fatalf("XID counter on rebuilt EventSet = %v (ok=%v), want 1", got, ok)
+	}
+}

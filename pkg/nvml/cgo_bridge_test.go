@@ -138,6 +138,14 @@ typedef struct {
 	uint32_t devToolsMode;
 } nvmlConfComputeSystemState_t;
 
+typedef struct {
+	uint32_t version;
+	uint32_t environment;
+	uint32_t ccFeature;
+	uint32_t devToolsMode;
+	uint32_t multiGpuMode;
+} nvmlSystemConfComputeSettings_v1_t;
+
 static int fake_device_sentinel = 42;
 static int inline_boundary_device = 43;
 static int heap_spill_device = 44;
@@ -151,6 +159,18 @@ nvmlReturn_t nvmlSystemGetConfComputeState(nvmlConfComputeSystemState_t *state) 
 	state->environment = 2U;
 	state->ccFeature = 1U;
 	state->devToolsMode = 0U;
+	return NVML_SUCCESS;
+}
+
+nvmlReturn_t nvmlSystemGetConfComputeSettings(nvmlSystemConfComputeSettings_v1_t *settings) {
+	uint32_t expected_ver = (uint32_t)(sizeof(nvmlSystemConfComputeSettings_v1_t) | (1U << 24U));
+	if (settings == NULL || settings->version != expected_ver) {
+		return NVML_ERROR_INVALID_ARGUMENT;
+	}
+	settings->environment = 2U;
+	settings->ccFeature = 1U;
+	settings->devToolsMode = 0U;
+	settings->multiGpuMode = 1U;
 	return NVML_SUCCESS;
 }
 
@@ -393,9 +413,18 @@ func verifyBridgeInlineHeapAndConfCompute(t *testing.T, bridge *cgoNvmlBridge) {
 		t.Fatalf("count=40 GetRunningProcessDetailList: ret=%v usedHeap=%v len=%d", ret, usedHeap, len(d40))
 	}
 
+	verifyBridgeConfCompute(t, bridge)
+}
+
+func verifyBridgeConfCompute(t *testing.T, bridge *cgoNvmlBridge) {
+	t.Helper()
 	ccState, ret := bridge.GetSystemConfComputeState()
 	if ret != nvml.SUCCESS || ccState.Environment != 2 || ccState.CcFeature != 1 || ccState.DevToolsMode != 0 {
 		t.Fatalf("GetSystemConfComputeState = (%+v, %v), want ({2 1 0}, SUCCESS)", ccState, ret)
+	}
+	ccSettings, ret := bridge.GetSystemConfComputeSettings()
+	if ret != nvml.SUCCESS || ccSettings.Environment != 2 || ccSettings.CcFeature != 1 || ccSettings.MultiGpuMode != 1 {
+		t.Fatalf("GetSystemConfComputeSettings = (%+v, %v), want MultiGpuMode=1 SUCCESS", ccSettings, ret)
 	}
 }
 
@@ -413,5 +442,8 @@ func TestCgoBridgeMissingSymbolsReturnFunctionNotFound(t *testing.T) {
 	}
 	if _, ret := bridge.GetSystemConfComputeState(); ret != nvml.ERROR_FUNCTION_NOT_FOUND {
 		t.Fatalf("GetSystemConfComputeState without libnvidia-ml = %v, want ERROR_FUNCTION_NOT_FOUND", ret)
+	}
+	if _, ret := bridge.GetSystemConfComputeSettings(); ret != nvml.ERROR_FUNCTION_NOT_FOUND {
+		t.Fatalf("GetSystemConfComputeSettings without libnvidia-ml = %v, want ERROR_FUNCTION_NOT_FOUND", ret)
 	}
 }

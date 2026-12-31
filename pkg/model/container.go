@@ -343,14 +343,12 @@ type GpuContainerMetrics struct {
 	MemUtil                   float64
 	MemUtilKnown              bool
 	MemUtilInvalid            bool
-	UtilSampled               bool
 	OfaUtil                   float64
 	OfaUtilKnown              bool
 	OfaUtilInvalid            bool
 	JpgUtil                   float64
 	JpgUtilKnown              bool
 	JpgUtilInvalid            bool
-	ExtUtilSampled            bool
 	AccountingSampled         bool
 	AccountingGpuUtil         uint32
 	AccountingMemUtil         uint32

@@ -481,6 +481,17 @@ func TestNewGpuMetricsProviderAndListenAndServeLifecycle(t *testing.T) {
 		},
 	})
 
+	AddValue(gmp.SmUtil, []string{
+		testNodeNamePrometheus,
+		testNamespacePrometheus,
+		testPodNamePrometheus,
+		testContainerNamePrometheus,
+		testContainerIDPrometheus,
+		model.K8sResource.String(),
+		testGpuUUIDPrometheus,
+		testModelNamePrometheus,
+	}, 42)
+
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("net.Listen ephemeral port: %v", err)
@@ -520,7 +531,8 @@ func TestNewGpuMetricsProviderAndListenAndServeLifecycle(t *testing.T) {
 		t.Fatalf("scraped /metrics missing expected series; len=%d", len(body))
 	}
 
-	// Verify OpenMetrics 1.0.0 content negotiation emits _created lines for XID counters.
+	// Verify OpenMetrics 1.0.0 content negotiation works without emitting synthetic *_created
+	// lines that would double counter series cardinality across the registry.
 	omReq, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		t.Fatalf("NewRequest OpenMetrics: %v", err)
@@ -540,9 +552,13 @@ func TestNewGpuMetricsProviderAndListenAndServeLifecycle(t *testing.T) {
 		t.Fatalf("OpenMetrics Content-Type = %q, want application/openmetrics-text...", omContentType)
 	}
 	omBody := string(omRaw)
-	if !strings.Contains(omBody, "kubex_gpu_device_xid_errors_created{") ||
+	if !strings.Contains(omBody, "kubex_gpu_device_xid_errors_total{") ||
+		!strings.Contains(omBody, MetricSmUtilName) ||
 		!strings.Contains(omBody, "# EOF") {
-		t.Fatalf("OpenMetrics body missing _created or # EOF:\n%s", omBody)
+		t.Fatalf("OpenMetrics body missing counter series or # EOF:\n%s", omBody)
+	}
+	if strings.Contains(omBody, "_created{") || strings.Contains(omBody, "_created ") {
+		t.Fatalf("OpenMetrics body unexpectedly emitted synthetic *_created series:\n%s", omBody)
 	}
 
 	cancel()

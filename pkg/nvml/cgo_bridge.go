@@ -71,9 +71,20 @@ typedef struct {
 	uint32_t devToolsMode;
 } bridge_nvml_conf_compute_system_state_t;
 
+typedef struct {
+	uint32_t version;
+	uint32_t environment;
+	uint32_t ccFeature;
+	uint32_t devToolsMode;
+	uint32_t multiGpuMode;
+} bridge_nvml_system_conf_compute_settings_v1_t;
+
 typedef bridge_nvml_return_t (*fn_get_handle_by_uuid_t)(const char *, bridge_nvml_device_t *);
 typedef bridge_nvml_return_t (*fn_get_system_conf_compute_state_t)(
 	bridge_nvml_conf_compute_system_state_t *
+);
+typedef bridge_nvml_return_t (*fn_get_system_conf_compute_settings_t)(
+	bridge_nvml_system_conf_compute_settings_v1_t *
 );
 typedef bridge_nvml_return_t (*fn_get_process_util_t)(
 	bridge_nvml_device_t,
@@ -96,6 +107,10 @@ static uint32_t bridge_processes_util_info_v1_version(void) {
 
 static uint32_t bridge_process_detail_list_v1_version(void) {
 	return (uint32_t)(sizeof(bridge_nvml_process_detail_list_v1_t) | (1U << 24U));
+}
+
+static uint32_t bridge_system_conf_compute_settings_v1_version(void) {
+	return (uint32_t)(sizeof(bridge_nvml_system_conf_compute_settings_v1_t) | (1U << 24U));
 }
 
 static size_t bridge_offset_util_count(void) {
@@ -176,6 +191,19 @@ static bridge_nvml_return_t bridge_get_system_conf_compute_state(
 	memset(out_state, 0, sizeof(*out_state));
 	fn_get_system_conf_compute_state_t fn = (fn_get_system_conf_compute_state_t)fn_ptr;
 	return fn(out_state);
+}
+
+static bridge_nvml_return_t bridge_get_system_conf_compute_settings(
+	void *fn_ptr,
+	bridge_nvml_system_conf_compute_settings_v1_t *out_settings
+) {
+	if (fn_ptr == NULL || out_settings == NULL) {
+		return BRIDGE_NVML_ERROR_FUNCTION_NOT_FOUND;
+	}
+	memset(out_settings, 0, sizeof(*out_settings));
+	out_settings->version = bridge_system_conf_compute_settings_v1_version();
+	fn_get_system_conf_compute_settings_t fn = (fn_get_system_conf_compute_settings_t)fn_ptr;
+	return fn(out_settings);
 }
 
 static bridge_nvml_return_t bridge_get_process_utilization(
@@ -409,19 +437,21 @@ type nvmlBridge interface {
 	GetProcessesUtilizationInfo(uuid string, lastSeenTs uint64) ([]nvml.ProcessUtilizationInfo_v1, nvml.Return)
 	GetRunningProcessDetailList(uuid string, mode uint32) ([]nvml.ProcessDetail_v1, nvml.Return)
 	GetSystemConfComputeState() (nvml.ConfComputeSystemState, nvml.Return)
+	GetSystemConfComputeSettings() (nvml.SystemConfComputeSettings, nvml.Return)
 	InvalidateHandle(uuid string)
 }
 
 type cgoNvmlBridge struct {
-	mu                      sync.Mutex
-	dlHandle                unsafe.Pointer
-	symbolsResolved         bool
-	fnGetHandleByUUID       unsafe.Pointer
-	fnGetProcessUtil        unsafe.Pointer
-	fnGetProcessesUtilInfo  unsafe.Pointer
-	fnGetRunningProcDetails unsafe.Pointer
-	fnGetConfComputeState   unsafe.Pointer
-	handlesByUUID           map[string]C.bridge_nvml_device_t
+	mu                       sync.Mutex
+	dlHandle                 unsafe.Pointer
+	symbolsResolved          bool
+	fnGetHandleByUUID        unsafe.Pointer
+	fnGetProcessUtil         unsafe.Pointer
+	fnGetProcessesUtilInfo   unsafe.Pointer
+	fnGetRunningProcDetails  unsafe.Pointer
+	fnGetConfComputeState    unsafe.Pointer
+	fnGetConfComputeSettings unsafe.Pointer
+	handlesByUUID            map[string]C.bridge_nvml_device_t
 }
 
 func newDefaultNvmlBridge() *cgoNvmlBridge {
@@ -459,6 +489,7 @@ func (b *cgoNvmlBridge) resolveSymbolsLocked() {
 	b.fnGetProcessesUtilInfo = resolveCgoSymbol(b.dlHandle, "nvmlDeviceGetProcessesUtilizationInfo")
 	b.fnGetRunningProcDetails = resolveCgoSymbol(b.dlHandle, "nvmlDeviceGetRunningProcessDetailList")
 	b.fnGetConfComputeState = resolveCgoSymbol(b.dlHandle, "nvmlSystemGetConfComputeState")
+	b.fnGetConfComputeSettings = resolveCgoSymbol(b.dlHandle, "nvmlSystemGetConfComputeSettings")
 }
 
 func resolveCgoSymbol(dlHandle unsafe.Pointer, name string) unsafe.Pointer {
@@ -731,6 +762,32 @@ func (b *cgoNvmlBridge) GetSystemConfComputeState() (nvml.ConfComputeSystemState
 		Environment:  uint32(cState.environment),
 		CcFeature:    uint32(cState.ccFeature),
 		DevToolsMode: uint32(cState.devToolsMode),
+	}, nvml.SUCCESS
+}
+
+func (b *cgoNvmlBridge) GetSystemConfComputeSettings() (nvml.SystemConfComputeSettings, nvml.Return) {
+	if b == nil {
+		return nvml.SystemConfComputeSettings{}, nvml.ERROR_FUNCTION_NOT_FOUND
+	}
+	b.mu.Lock()
+	b.resolveSymbolsLocked()
+	fn := b.fnGetConfComputeSettings
+	b.mu.Unlock()
+	if fn == nil {
+		return nvml.SystemConfComputeSettings{}, nvml.ERROR_FUNCTION_NOT_FOUND
+	}
+
+	var cSettings C.bridge_nvml_system_conf_compute_settings_v1_t
+	ret := nvml.Return(C.bridge_get_system_conf_compute_settings(fn, &cSettings))
+	if ret != nvml.SUCCESS {
+		return nvml.SystemConfComputeSettings{}, ret
+	}
+	return nvml.SystemConfComputeSettings{
+		Version:      uint32(cSettings.version),
+		Environment:  uint32(cSettings.environment),
+		CcFeature:    uint32(cSettings.ccFeature),
+		DevToolsMode: uint32(cSettings.devToolsMode),
+		MultiGpuMode: uint32(cSettings.multiGpuMode),
 	}, nvml.SUCCESS
 }
 

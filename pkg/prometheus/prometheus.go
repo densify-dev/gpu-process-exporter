@@ -140,8 +140,7 @@ func NewGpuMetricsProvider() *GpuMetricsProvider {
 
 func newMetricsHandler(reg prometheus.Registerer, gatherer prometheus.Gatherer) http.Handler {
 	handler := promhttp.HandlerFor(gatherer, promhttp.HandlerOpts{
-		EnableOpenMetrics:                   true,
-		EnableOpenMetricsTextCreatedSamples: true,
+		EnableOpenMetrics: true,
 	})
 	if reg != nil {
 		return promhttp.InstrumentMetricHandler(reg, handler)

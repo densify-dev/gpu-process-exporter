@@ -91,6 +91,26 @@ func newMpsAttributionTest(
 		TotalMemory: 80 * 1024 * model.MiB,
 	}
 	device.GetUUIDFunc = func() (string, nvmlapi.Return) { return uuid, nvmlapi.SUCCESS }
+	if device.GetNameFunc == nil {
+		device.GetNameFunc = func() (string, nvmlapi.Return) {
+			return info.ModelName, nvmlapi.SUCCESS
+		}
+	}
+	if device.GetAccountingModeFunc == nil {
+		device.GetAccountingModeFunc = func() (nvmlapi.EnableState, nvmlapi.Return) {
+			return nvmlapi.FEATURE_DISABLED, nvmlapi.SUCCESS
+		}
+	}
+	if device.GetMemoryInfo_v2Func == nil {
+		device.GetMemoryInfo_v2Func = func() (nvmlapi.Memory_v2, nvmlapi.Return) {
+			return nvmlapi.Memory_v2{Total: info.TotalMemory}, nvmlapi.SUCCESS
+		}
+	}
+	if device.GetMigModeFunc == nil {
+		device.GetMigModeFunc = func() (int, int, nvmlapi.Return) {
+			return nvmlapi.DEVICE_MIG_DISABLE, nvmlapi.DEVICE_MIG_DISABLE, nvmlapi.ERROR_NOT_SUPPORTED
+		}
+	}
 	if device.GetGraphicsRunningProcessesFunc == nil {
 		device.GetGraphicsRunningProcessesFunc = func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
 			return nil, nvmlapi.SUCCESS
@@ -124,7 +144,6 @@ func newMpsAttributionTest(
 	})
 	gmp := newTestGpuMetricsProvider()
 	mc := NewMetricsCollector(store, cfg, gmp)
-	mc.devices[uuid] = info
 
 	return mc, gmp
 }
@@ -481,5 +500,116 @@ func TestSystemConfComputeDisabledSkipsProtectedMemoryQueries(t *testing.T) {
 	}
 	if got := gatherSeriesByContainer(t, gmp.ProtectedMemoryBytes); len(got) != 0 {
 		t.Fatalf("ProtectedMemoryBytes when CC disabled = %+v, want empty", got)
+	}
+}
+
+func TestSharedMpsClientWithIdleOrActiveRegularProcessOmitsContainerUtil(t *testing.T) {
+	const (
+		cidServer = "1212121212121212121212121212121212121212121212121212121212121212"
+		cidClient = "3434343434343434343434343434343434343434343434343434343434343434"
+		gib       = uint64(1024 * model.MiB)
+	)
+
+	var utilSamples []nvmlapi.ProcessUtilizationSample
+	device := &nvmlmock.Device{
+		GetComputeRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			return []nvmlapi.ProcessInfo{
+				{Pid: 800, UsedGpuMemory: 10 * gib}, // shared nvidia-cuda-mps-server in cidServer
+				{Pid: 802, UsedGpuMemory: 1 * gib},  // regular non-MPS process in cidClient
+			}, nvmlapi.SUCCESS
+		},
+		GetMPSComputeRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			return []nvmlapi.ProcessInfo{
+				{Pid: 801, UsedGpuMemory: 4 * gib}, // shared-MPS client in cidClient
+			}, nvmlapi.SUCCESS
+		},
+		GetProcessUtilizationFunc: func(uint64) ([]nvmlapi.ProcessUtilizationSample, nvmlapi.Return) {
+			return utilSamples, nvmlapi.SUCCESS
+		},
+	}
+
+	mc, gmp := newMpsAttributionTest(t, []mpsTestProc{
+		{pid: 800, containerID: cidServer, cmdline: []byte("/usr/bin/nvidia-cuda-mps-server\x00")},
+		{pid: 801, containerID: cidClient, cmdline: []byte("/usr/bin/python3\x00mps_client.py\x00")},
+		{pid: 802, containerID: cidClient, cmdline: []byte("/usr/bin/python3\x00regular_helper.py\x00")},
+	}, device)
+	mc.utilizationLastSeenByGpu["GPU-MPS-1"] = 1_000_000
+
+	// Poll 1: shared MPS daemon is 70% busy, regular process 802 in cidClient is idle (absent from utilSamples),
+	// and shared-MPS client 801 has no direct utilization record -> cidClient MUST NOT get an invented 0!
+	utilSamples = []nvmlapi.ProcessUtilizationSample{
+		{Pid: 800, TimeStamp: 2_000_000, SmUtil: 70, MemUtil: 35},
+	}
+	mc.collect(
+		func() (int, nvmlapi.Return) { return 1, nvmlapi.SUCCESS },
+		func(int) (nvmlapi.Device, nvmlapi.Return) { return device, nvmlapi.SUCCESS },
+	)
+
+	mem := gatherSeriesByContainer(t, gmp.MemoryBytes)
+	if mem[cidClient] != float64(5*gib) {
+		t.Fatalf("cidClient MemoryBytes (4 GiB MPS + 1 GiB regular) = %v, want %v", mem[cidClient], float64(5*gib))
+	}
+	if sm := gatherCounterSeriesByContainer(t, gmp.SmUtil); len(sm) != 0 {
+		t.Fatalf("SmUtil with shared-MPS client + idle regular process = %+v, want empty (no invented 0)", sm)
+	}
+	if memU := gatherCounterSeriesByContainer(t, gmp.MemoryUtil); len(memU) != 0 {
+		t.Fatalf("MemoryUtil with shared-MPS client + idle regular process = %+v, want empty", memU)
+	}
+
+	// Poll 2: regular process 802 reports 10% SM while shared-MPS client 801 remains unattributed ->
+	// incomplete container subtotal must still be withheld rather than undercounting as 10%!
+	utilSamples = []nvmlapi.ProcessUtilizationSample{
+		{Pid: 800, TimeStamp: 3_000_000, SmUtil: 70, MemUtil: 35},
+		{Pid: 802, TimeStamp: 3_000_000, SmUtil: 10, MemUtil: 5},
+	}
+	mc.collect(
+		func() (int, nvmlapi.Return) { return 1, nvmlapi.SUCCESS },
+		func(int) (nvmlapi.Device, nvmlapi.Return) { return device, nvmlapi.SUCCESS },
+	)
+	if sm := gatherCounterSeriesByContainer(t, gmp.SmUtil); len(sm) != 0 {
+		t.Fatalf("SmUtil with shared-MPS client + active regular process = %+v, want withheld subtotal", sm)
+	}
+}
+
+func TestConfComputeMultiGpuProtectedPcieSettingsKeepsProtectedScanEnabled(t *testing.T) {
+	const cidA = "abababababababababababababababababababababababababababababababab"
+	device := &nvmlmock.Device{
+		GetComputeRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			return []nvmlapi.ProcessInfo{{Pid: 901, UsedGpuMemory: 4096}}, nvmlapi.SUCCESS
+		},
+		GetMPSComputeRunningProcessesFunc: func() ([]nvmlapi.ProcessInfo, nvmlapi.Return) {
+			return nil, nvmlapi.ERROR_NOT_SUPPORTED
+		},
+	}
+
+	mc, gmp := newMpsAttributionTest(t, []mpsTestProc{
+		{pid: 901, containerID: cidA, cmdline: []byte("/usr/bin/python3\x00")},
+	}, device)
+	detailCalls := 0
+	mc.bridge = &fakeNvmlBridge{
+		getConfComputeStateFn: func() (nvmlapi.ConfComputeSystemState, nvmlapi.Return) {
+			return nvmlapi.ConfComputeSystemState{CcFeature: 0}, nvmlapi.SUCCESS
+		},
+		getConfComputeSettingsFn: func() (nvmlapi.SystemConfComputeSettings, nvmlapi.Return) {
+			return nvmlapi.SystemConfComputeSettings{
+				CcFeature:    0,
+				MultiGpuMode: 1, // NVML_CC_SYSTEM_MULTIGPU_PROTECTED_PCIE
+			}, nvmlapi.SUCCESS
+		},
+		getDetailFn: func(string, uint32) ([]nvmlapi.ProcessDetail_v1, nvmlapi.Return) {
+			detailCalls++
+			return []nvmlapi.ProcessDetail_v1{{Pid: 901, UsedGpuCcProtectedMemory: 2048}}, nvmlapi.SUCCESS
+		},
+	}
+
+	mc.collect(
+		func() (int, nvmlapi.Return) { return 1, nvmlapi.SUCCESS },
+		func(int) (nvmlapi.Device, nvmlapi.Return) { return device, nvmlapi.SUCCESS },
+	)
+	if detailCalls == 0 {
+		t.Fatal("expected GetRunningProcessDetailList to remain enabled when MultiGpuMode=PROTECTED_PCIE")
+	}
+	if got := gatherSeriesByContainer(t, gmp.ProtectedMemoryBytes)[cidA]; got != 2048 {
+		t.Fatalf("ProtectedMemoryBytes with MultiGpuMode=PROTECTED_PCIE = %v, want 2048", got)
 	}
 }

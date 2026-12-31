@@ -92,7 +92,13 @@ func (mc *MetricsCollector) ensureXidEventSet() bool {
 	if ret != nvml.SUCCESS || set == nil {
 		if isPermanentUnsupported(ret) {
 			mc.xid.unsupported = true
+			return false
 		}
+		nodeName := ""
+		if mc.cfg != nil {
+			nodeName = mc.cfg.NodeName
+		}
+		mc.scheduleXidRebuildRateLimited(nodeName, "create", ret)
 		return false
 	}
 	mc.xid.eventSet = set
@@ -112,7 +118,7 @@ func (mc *MetricsCollector) freeXidEventSet() {
 }
 
 func (mc *MetricsCollector) registerDeviceForXidEvents(device nvml.Device, state *deviceState) {
-	if state == nil || state.invalidated || !mc.ensureXidEventSet() {
+	if state == nil || state.invalidated || state.caps.xidEventsUnsupported || !mc.ensureXidEventSet() {
 		return
 	}
 	uuid := state.info.Uuid
@@ -132,9 +138,24 @@ func (mc *MetricsCollector) registerDeviceForXidEvents(device nvml.Device, state
 		delete(mc.xid.retainedByUID, uuid)
 		return
 	}
+	if isPermanentUnsupported(ret) {
+		// Per nvml.h: on NVML_ERROR_NOT_SUPPORTED the event set remains valid for other devices;
+		// memoize per device so RegisterEvents is not retried on every 1s poll.
+		state.caps.xidEventsUnsupported = true
+		return
+	}
 	if isDeviceInvalidatingError(ret) {
 		state.markInvalidated(mc)
+		return
 	}
+	// Per nvml.h: after NVML_ERROR_UNKNOWN from nvmlDeviceRegisterEvents, the event set is in an
+	// undefined state and must be freed immediately rather than reused for other GPUs or Wait(0).
+	nodeName := ""
+	if mc.cfg != nil {
+		nodeName = mc.cfg.NodeName
+	}
+	mc.freeXidEventSet()
+	mc.scheduleXidRebuildRateLimited(nodeName, "register", ret)
 }
 
 func (mc *MetricsCollector) drainXidEvents() {
@@ -152,11 +173,8 @@ func (mc *MetricsCollector) drainXidEvents() {
 			mc.xid.rebuildBackoffUntilTick = 0
 			return
 		}
-		if ret == nvml.ERROR_GPU_IS_LOST {
-			mc.scheduleXidRebuildRateLimited(nodeName)
-			return
-		}
 		if ret != nvml.SUCCESS {
+			mc.scheduleXidRebuildRateLimited(nodeName, "wait", ret)
 			return
 		}
 		if ev.EventType&nvml.EventTypeXidCriticalError == 0 {
@@ -195,10 +213,10 @@ func (mc *MetricsCollector) drainXidEvents() {
 	}
 }
 
-func (mc *MetricsCollector) scheduleXidRebuildRateLimited(nodeName string) {
+func (mc *MetricsCollector) scheduleXidRebuildRateLimited(nodeName, op string, ret nvml.Return) {
 	mc.xid.needsRebuild = true
 	// Allow an immediate first rebuild on the next tick; if the fresh EventSet still hits
-	// ERROR_GPU_IS_LOST while a GPU remains off the bus, back off to slow-tier cadence.
+	// an error while a GPU remains faulted, back off to slow-tier cadence.
 	if mc.xid.rebuildBackoffUntilTick == 0 {
 		mc.xid.rebuildBackoffUntilTick = mc.tickCount + 1
 	} else {
@@ -206,18 +224,15 @@ func (mc *MetricsCollector) scheduleXidRebuildRateLimited(nodeName string) {
 	}
 
 	now := mc.now()
-	window := defaultHandleErrLogWindow
-	if mc.cfg != nil {
-		if mc.cfg.ScrapeInterval > window {
-			window = mc.cfg.ScrapeInterval
-		}
-		if d := 10 * mc.cfg.DriverPollInterval; d > window {
-			window = d
-		}
-	}
+	window := mc.errorLogWindow()
 	if mc.xid.lastRebuildLog.IsZero() || now.Sub(mc.xid.lastRebuildLog) >= window {
 		mc.xid.lastRebuildLog = now
-		log.Printf("nvml: xid event set reported ERROR_GPU_IS_LOST on node=%s; scheduling rebuild", nodeName)
+		log.Printf(
+			"nvml: xid event set reported %s during %s on node=%s; scheduling rebuild",
+			nvml.ErrorString(ret),
+			op,
+			nodeName,
+		)
 	}
 }
 

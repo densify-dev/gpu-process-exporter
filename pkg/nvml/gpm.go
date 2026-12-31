@@ -17,8 +17,15 @@ const (
 )
 
 type gpmCounterState struct {
-	accumulated float64
-	emitted     bool
+	accumulated   float64
+	emitted       bool
+	hasValidRead  bool
+	lastValidTick uint64
+}
+
+func (c *gpmCounterState) markValidRead(tick uint64) {
+	c.hasValidRead = true
+	c.lastValidTick = tick
 }
 
 type deviceGpmState struct {
@@ -66,6 +73,72 @@ func (mc *MetricsCollector) now() time.Time {
 	return time.Now()
 }
 
+func (mc *MetricsCollector) probeDeviceGpmSupport(device nvml.Device, state *deviceState) bool {
+	g := &state.gpm
+	if mc.gpmSampleAllocFn == nil || mc.gpmMetricsGetFn == nil {
+		g.probed = true
+		g.supported = false
+		return false
+	}
+	support, ret := device.GpmQueryDeviceSupport()
+	if isDeviceInvalidatingError(ret) {
+		state.markInvalidated(mc)
+		return false
+	}
+	if isMetricUnsupportedError(ret) || (ret == nvml.SUCCESS && support.IsSupportedDevice == 0) {
+		mc.clearLookupErrorLog(state.info.Index, "gpm_probe")
+		g.probed = true
+		g.supported = false
+		return false
+	}
+	if ret != nvml.SUCCESS {
+		mc.logLookupErrorRateLimited(
+			state.info.Index,
+			"gpm_probe",
+			ret,
+			"nvml: gpm support query for device index %d failed: %s; will retry on slow tier",
+		)
+		return false
+	}
+
+	prev, ret1 := mc.gpmSampleAllocFn()
+	if ret1 != nvml.SUCCESS || prev == nil {
+		mc.handleGpmSampleAllocError(state, ret1)
+		return false
+	}
+	curr, ret2 := mc.gpmSampleAllocFn()
+	if ret2 != nvml.SUCCESS || curr == nil {
+		_ = prev.Free()
+		mc.handleGpmSampleAllocError(state, ret2)
+		return false
+	}
+
+	mc.clearLookupErrorLog(state.info.Index, "gpm_probe")
+	g.prevSample = prev
+	g.currSample = curr
+	g.probed = true
+	g.supported = true
+	return true
+}
+
+func (mc *MetricsCollector) handleGpmSampleAllocError(state *deviceState, ret nvml.Return) {
+	if isDeviceInvalidatingError(ret) {
+		state.markInvalidated(mc)
+		return
+	}
+	if isMetricUnsupportedError(ret) {
+		state.gpm.probed = true
+		state.gpm.supported = false
+		return
+	}
+	mc.logLookupErrorRateLimited(
+		state.info.Index,
+		"gpm_probe",
+		ret,
+		"nvml: gpm sample alloc for device index %d failed: %s; will retry on slow tier",
+	)
+}
+
 // collectDeviceGpm runs zero-sleep two-sample NVML GPM collection on the slow tier.
 // It returns whether GPM provided fresh PCIe TX and RX throughput readings so the caller
 // can fall back to GetPcieThroughput whenever GPM is disabled, unsupported, priming, or fails.
@@ -79,35 +152,8 @@ func (mc *MetricsCollector) collectDeviceGpm(
 	}
 
 	g := &state.gpm
-	if !g.probed {
-		g.probed = true
-		support, ret := device.GpmQueryDeviceSupport()
-		if isDeviceInvalidatingError(ret) {
-			state.markInvalidated(mc)
-			return false, false
-		}
-		if ret != nvml.SUCCESS || support.IsSupportedDevice == 0 {
-			g.supported = false
-			return false, false
-		}
-		if mc.gpmSampleAllocFn == nil || mc.gpmMetricsGetFn == nil {
-			g.supported = false
-			return false, false
-		}
-		prev, ret1 := mc.gpmSampleAllocFn()
-		if ret1 != nvml.SUCCESS || prev == nil {
-			g.supported = false
-			return false, false
-		}
-		curr, ret2 := mc.gpmSampleAllocFn()
-		if ret2 != nvml.SUCCESS || curr == nil {
-			_ = prev.Free()
-			g.supported = false
-			return false, false
-		}
-		g.prevSample = prev
-		g.currSample = curr
-		g.supported = true
+	if !g.probed && !mc.probeDeviceGpmSupport(device, state) {
+		return false, false
 	}
 
 	if !g.supported {
@@ -185,9 +231,9 @@ func (mc *MetricsCollector) collectDeviceGpm(
 	}
 
 	dtSec := dt.Seconds()
-	applyGpmUtilCounter(&g.grEngine, metricsGet.Metrics[0], dtSec)
-	applyGpmUtilCounter(&g.tensor, metricsGet.Metrics[1], dtSec)
-	applyGpmUtilCounter(&g.dram, metricsGet.Metrics[2], dtSec)
+	applyGpmUtilCounter(&g.grEngine, metricsGet.Metrics[0], dtSec, mc.tickCount)
+	applyGpmUtilCounter(&g.tensor, metricsGet.Metrics[1], dtSec, mc.tickCount)
+	applyGpmUtilCounter(&g.dram, metricsGet.Metrics[2], dtSec, mc.tickCount)
 
 	if m := metricsGet.Metrics[3]; isValidGpmRate(m) {
 		snap.pcieTxBytesPerSecond = prometheus.ValidFloat64(m.Value * gpmMibToBytes)
@@ -200,7 +246,7 @@ func (mc *MetricsCollector) collectDeviceGpm(
 	return pcieTxFromGpm, pcieRxFromGpm
 }
 
-func applyGpmUtilCounter(counter *gpmCounterState, m nvml.GpmMetric, dtSec float64) {
+func applyGpmUtilCounter(counter *gpmCounterState, m nvml.GpmMetric, dtSec float64, tick uint64) {
 	if nvml.Return(m.NvmlReturn) != nvml.SUCCESS || math.IsNaN(m.Value) || math.IsInf(m.Value, 0) {
 		return
 	}
@@ -209,6 +255,7 @@ func applyGpmUtilCounter(counter *gpmCounterState, m nvml.GpmMetric, dtSec float
 	}
 	counter.accumulated += m.Value * dtSec
 	counter.emitted = true
+	counter.markValidRead(tick)
 }
 
 func isValidGpmRate(m nvml.GpmMetric) bool {

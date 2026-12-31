@@ -9,6 +9,7 @@ import (
 	"math"
 	"sort"
 	"strconv"
+	"time"
 	"unsafe"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
@@ -26,7 +27,10 @@ const (
 	maxUtilPercent             = 100.0
 	minValidSampleDeltaUs      = uint64(1000) // >= 1ms filters duplicate/flush sub-ms artifacts
 	minNoEvictionHorizonSec    = 5.0          // well within NVML's ~14s GetSamples ring buffer
+	maxNoEvictionHorizonSec    = 10.0         // strictly below NVML's ~14s GetSamples ring buffer even for poll >= 5s
 	noEvictionPollMultiplier   = 3.0
+	minUtilStalenessTicks      = uint64(3)
+	gpmStalenessSlowMult       = uint64(2)
 	unknownArchName            = "unknown"
 	detailProcessModeSlotCount = 3
 )
@@ -54,6 +58,7 @@ type deviceCapabilities struct {
 	clockEventUnsupported    bool
 	clockThrottleUnsupported bool
 	migCheckUnsupported      bool
+	xidEventsUnsupported     bool
 	violationUnsupported     map[nvml.PerfPolicyType]bool
 
 	// Fast-tier (1s) per-device capability memoization.
@@ -73,39 +78,50 @@ type fieldKey struct {
 }
 
 type deviceUtilState struct {
-	lastSeenTs      uint64
-	accumulated     float64
-	emitted         bool
-	useFallback     bool
-	unsupported     bool
-	sawGap          bool
-	samplePeriodSec float64
+	lastSeenTs          uint64
+	accumulated         float64
+	emitted             bool
+	useFallback         bool
+	unsupported         bool
+	sawGap              bool
+	samplePeriodSec     float64
+	hasValidRead        bool
+	lastValidTick       uint64
+	emptyNotFoundStreak uint64
+}
+
+func (u *deviceUtilState) markValidRead(tick uint64) {
+	u.hasValidRead = true
+	u.lastValidTick = tick
 }
 
 type deviceState struct {
-	info               *model.DeviceInfo
-	caps               deviceCapabilities
-	nvlinkSource       nvlinkCounterSource
-	activeNvLinks      []uint32
-	fieldsInit         bool
-	nvlinkFieldsAdded  bool
-	activeFields       []nvml.FieldValue
-	prunedFields       map[fieldKey]bool
-	fieldBatchScratch  []nvml.FieldValue
-	fieldValuesScratch map[fieldKey]float64
-	primed             bool
-	invalidated        bool
-	syntheticCapacity  bool
-	backoffUntilTick   uint64
-	capacityLogged     bool
-	smUtil             deviceUtilState
-	memUtil            deviceUtilState
-	encUtil            deviceUtilState
-	decUtil            deviceUtilState
-	procUtilCursor     processUtilCursor
-	extProcUtilCursor  processUtilCursor
-	gpm                deviceGpmState
-	slowSnapshot       deviceSlowTelemetry
+	info                  *model.DeviceInfo
+	caps                  deviceCapabilities
+	nvlinkSource          nvlinkCounterSource
+	activeNvLinks         []uint32
+	fieldsInit            bool
+	nvlinkFieldsAdded     bool
+	activeFields          []nvml.FieldValue
+	prunedFields          map[fieldKey]bool
+	fieldBatchScratch     []nvml.FieldValue
+	fieldValuesScratch    map[fieldKey]float64
+	primed                bool
+	invalidated           bool
+	invalidatedAt         time.Time
+	hasSeenTick           bool
+	lastSeenTick          uint64
+	backoffUntilTick      uint64
+	capacityLogged        bool
+	gpuSamplesEmptyStreak uint64
+	smUtil                deviceUtilState
+	memUtil               deviceUtilState
+	encUtil               deviceUtilState
+	decUtil               deviceUtilState
+	procUtilCursor        processUtilCursor
+	extProcUtilCursor     processUtilCursor
+	gpm                   deviceGpmState
+	slowSnapshot          deviceSlowTelemetry
 }
 
 type deviceSlowTelemetry struct {
@@ -212,12 +228,26 @@ func carryOverDeviceUtil(dst, src *deviceUtilState, resetCursor bool) {
 	}
 	dst.accumulated = src.accumulated
 	dst.emitted = src.emitted
+	dst.hasValidRead = src.hasValidRead
+	dst.lastValidTick = src.lastValidTick
 	dst.sawGap = true
+}
+
+func (s *deviceState) markSeen(tick uint64) {
+	if s == nil {
+		return
+	}
+	s.hasSeenTick = true
+	s.lastSeenTick = tick
+	s.invalidatedAt = time.Time{}
 }
 
 func (s *deviceState) markInvalidated(mc *MetricsCollector) {
 	if s == nil {
 		return
+	}
+	if !s.invalidated && mc != nil {
+		s.invalidatedAt = mc.now()
 	}
 	s.invalidated = true
 	s.slowSnapshot = deviceSlowTelemetry{}
@@ -296,8 +326,20 @@ func (mc *MetricsCollector) discoverDevice(
 ) (*deviceState, bool) {
 	modelName, ret := device.GetName()
 	if ret != nvml.SUCCESS {
-		log.Printf("nvml: get model name for device %s failed: %s", uuid, nvml.ErrorString(ret))
-		return nil, false
+		mc.logNameErrorRateLimited(index, uuid, ret)
+		if isDeviceInvalidatingError(ret) {
+			if prev != nil {
+				prev.info.Index = index
+				prev.markInvalidated(mc)
+			}
+			return nil, false
+		}
+		if prev == nil || prev.info == nil || prev.info.ModelName == "" {
+			return nil, false
+		}
+		modelName = prev.info.ModelName
+	} else {
+		mc.clearLookupErrorLog(index, "name")
 	}
 
 	var accountingEnabled bool
@@ -315,18 +357,33 @@ func (mc *MetricsCollector) discoverDevice(
 	}
 	state := newDeviceState(info)
 	state.carryOverFrom(prev)
-	if mc.collectDeviceMetricsEnabled() {
+	// Always track MIG mode regardless of COLLECT_DEVICE_METRICS so MIG on -> off clears
+	// memoized container process-utilization unsupported flags.
+	mc.populateMigMode(device, state)
+	if mc.collectDeviceMetricsEnabled() && !state.invalidated {
 		mc.populateStaticMetadata(device, state)
 	}
 
-	if total, _, _, _, ok := state.queryMemory(device, mc); ok && total > 0 {
-		info.TotalMemory = total
-	} else if !state.capacityLogged {
-		log.Printf("nvml: memory capacity unavailable for device %s; will retry on slow tier", uuid)
-		state.capacityLogged = true
+	if !state.invalidated {
+		if total, _, _, _, ok := state.queryMemory(device, mc); ok && total > 0 {
+			info.TotalMemory = total
+		} else if !state.capacityLogged {
+			log.Printf("nvml: memory capacity unavailable for device %s; will retry on slow tier", uuid)
+			state.capacityLogged = true
+		}
 	}
 
 	return state, true
+}
+
+func (mc *MetricsCollector) populateMigMode(device nvml.Device, state *deviceState) {
+	if cur, _, ret := device.GetMigMode(); ret == nvml.SUCCESS {
+		state.info.MigEnabled = cur == nvml.DEVICE_MIG_ENABLE
+	} else if isMetricUnsupportedError(ret) {
+		state.caps.migCheckUnsupported = true
+	} else if isDeviceInvalidatingError(ret) {
+		state.markInvalidated(mc)
+	}
 }
 
 func (mc *MetricsCollector) populateStaticMetadata(device nvml.Device, state *deviceState) {
@@ -345,11 +402,6 @@ func (mc *MetricsCollector) populateStaticMetadata(device nvml.Device, state *de
 	} else {
 		state.info.Architecture = unknownArchName
 	}
-	if cur, _, ret := device.GetMigMode(); ret == nvml.SUCCESS {
-		state.info.MigEnabled = cur == nvml.DEVICE_MIG_ENABLE
-	} else if isMetricUnsupportedError(ret) {
-		state.caps.migCheckUnsupported = true
-	}
 }
 
 func (mc *MetricsCollector) checkDeviceStateValid(
@@ -361,7 +413,7 @@ func (mc *MetricsCollector) checkDeviceStateValid(
 	if state == nil || state.invalidated || state.info.Index != index {
 		return false
 	}
-	if slowTick && mc.collectDeviceMetricsEnabled() && !state.caps.migCheckUnsupported {
+	if slowTick && !state.caps.migCheckUnsupported {
 		if cur, _, ret := device.GetMigMode(); ret == nvml.SUCCESS {
 			if (cur == nvml.DEVICE_MIG_ENABLE) != state.info.MigEnabled {
 				return false
@@ -506,23 +558,16 @@ func (mc *MetricsCollector) collectDeviceUtilEngineWithPrefetch(
 			valType, samples, ret = device.GetSamples(sampleType, us.lastSeenTs)
 		}
 		if ret == nvml.SUCCESS {
+			us.emptyNotFoundStreak = 0
 			mc.integrateDeviceSamples(us, valType, samples, emitZero)
 			return
 		}
 		if ret == nvml.ERROR_NOT_FOUND {
-			if us.lastSeenTs > 0 && !prefetched.regressed {
-				if _, probeSamples, probeRet := device.GetSamples(sampleType, 0); probeRet == nvml.SUCCESS {
-					var rawMax0 uint64
-					for _, s := range probeSamples {
-						if s.TimeStamp > rawMax0 {
-							rawMax0 = s.TimeStamp
-						}
-					}
-					if rawMax0 > 0 && rawMax0 < us.lastSeenTs {
-						// Backwards driver timestamp epoch: re-prime cursor without replaying history.
-						us.lastSeenTs = rawMax0
-						us.samplePeriodSec = 0
-						us.sawGap = false
+			if us.lastSeenTs > 0 && !prefetched.regressed && !prefetched.notFoundHandled {
+				us.emptyNotFoundStreak++
+				if us.emptyNotFoundStreak >= mc.regressionProbeCadenceTicks() {
+					us.emptyNotFoundStreak = 0
+					if mc.probeDeviceUtilTimestampRegression(device, sampleType, us) {
 						return
 					}
 				}
@@ -531,6 +576,7 @@ func (mc *MetricsCollector) collectDeviceUtilEngineWithPrefetch(
 			if emitZero {
 				us.emitted = true
 			}
+			us.markValidRead(mc.tickCount)
 			return
 		}
 		if isMetricUnsupportedError(ret) {
@@ -552,6 +598,7 @@ func (mc *MetricsCollector) collectDeviceUtilEngineWithPrefetch(
 			if emitZero || delta > 0 {
 				us.emitted = true
 			}
+			us.markValidRead(mc.tickCount)
 		}
 		return
 	}
@@ -560,6 +607,32 @@ func (mc *MetricsCollector) collectDeviceUtilEngineWithPrefetch(
 	} else if isDeviceInvalidatingError(ret) {
 		state.markInvalidated(mc)
 	}
+}
+
+func (mc *MetricsCollector) probeDeviceUtilTimestampRegression(
+	device nvml.Device,
+	sampleType nvml.SamplingType,
+	us *deviceUtilState,
+) bool {
+	_, probeSamples, probeRet := device.GetSamples(sampleType, 0)
+	if probeRet != nvml.SUCCESS {
+		return false
+	}
+	var rawMax0 uint64
+	for _, s := range probeSamples {
+		if s.TimeStamp > rawMax0 {
+			rawMax0 = s.TimeStamp
+		}
+	}
+	if rawMax0 == 0 || rawMax0 >= us.lastSeenTs {
+		return false
+	}
+	// Backwards driver timestamp epoch: re-prime cursor without replaying history.
+	us.lastSeenTs = rawMax0
+	us.samplePeriodSec = 0
+	us.sawGap = false
+	us.markValidRead(mc.tickCount)
+	return true
 }
 
 func (mc *MetricsCollector) pollIntervalSeconds() float64 {
@@ -572,8 +645,12 @@ func (mc *MetricsCollector) pollIntervalSeconds() float64 {
 	return 1.0
 }
 
+func noEvictionHorizonForPollSeconds(pollIntervalSec float64) float64 {
+	return min(maxNoEvictionHorizonSec, max(minNoEvictionHorizonSec, noEvictionPollMultiplier*pollIntervalSec))
+}
+
 func (mc *MetricsCollector) noEvictionHorizonSeconds() float64 {
-	return max(minNoEvictionHorizonSec, noEvictionPollMultiplier*mc.pollIntervalSeconds())
+	return noEvictionHorizonForPollSeconds(mc.pollIntervalSeconds())
 }
 
 type decodedSample struct {
@@ -592,6 +669,7 @@ func (mc *MetricsCollector) integrateDeviceSamples(
 		if emitZero {
 			us.emitted = true
 		}
+		us.markValidRead(mc.tickCount)
 		return
 	}
 
@@ -620,8 +698,11 @@ func (mc *MetricsCollector) integrateDeviceSamples(
 	if us.lastSeenTs > 0 && newestAllTs < us.lastSeenTs {
 		us.lastSeenTs = newestAllTs
 		us.sawGap = false
-		if newestValidTs > 0 && emitZero {
-			us.emitted = true
+		if newestValidTs > 0 {
+			if emitZero {
+				us.emitted = true
+			}
+			us.markValidRead(mc.tickCount)
 		}
 		return
 	}
@@ -652,6 +733,7 @@ func (mc *MetricsCollector) integrateDeviceSamples(
 		if emitZero {
 			us.emitted = true
 		}
+		us.markValidRead(mc.tickCount)
 		return
 	}
 
@@ -663,6 +745,9 @@ func (mc *MetricsCollector) integrateDeviceSamples(
 	us.sawGap = false
 	if (anyValidAfterCursor && emitZero) || added > 0 {
 		us.emitted = true
+	}
+	if anyValidAfterCursor || newestValidTs > 0 {
+		us.markValidRead(mc.tickCount)
 	}
 }
 
@@ -752,12 +837,10 @@ func (mc *MetricsCollector) collectDeviceSlowTier(device nvml.Device, state *dev
 	if !mc.collectDeviceMetricsEnabled() {
 		// Re-validate TotalMemory on every slow-tier tick so known -> restricted -> recovered
 		// transitions stay accurate even when full device metrics are disabled.
-		if !state.syntheticCapacity {
-			if total, _, _, _, ok := state.queryMemory(device, mc); ok && total > 0 {
-				state.info.TotalMemory = total
-			} else {
-				state.info.TotalMemory = 0
-			}
+		if total, _, _, _, ok := state.queryMemory(device, mc); ok && total > 0 {
+			state.info.TotalMemory = total
+		} else {
+			state.info.TotalMemory = 0
 		}
 		if !state.invalidated {
 			state.primed = true
@@ -773,7 +856,7 @@ func (mc *MetricsCollector) collectDeviceSlowTier(device nvml.Device, state *dev
 		snap.memoryUsedBytes = prometheus.ValidFloat64(float64(used))
 		snap.memoryFreeBytes = prometheus.ValidFloat64(float64(free))
 		snap.memoryReservedBytes = reserved
-	} else if !state.syntheticCapacity {
+	} else {
 		state.info.TotalMemory = 0
 	}
 	if state.invalidated {
@@ -1338,6 +1421,46 @@ func (mc *MetricsCollector) publishDeviceSnapshot() {
 	mc.gmp.DeviceCollector.Update(&prometheus.DeviceSnapshot{Devices: devices})
 }
 
+func (mc *MetricsCollector) utilStalenessTicks() uint64 {
+	return max(minUtilStalenessTicks, mc.slowPollTicks())
+}
+
+func (mc *MetricsCollector) gpmStalenessTicks() uint64 {
+	return gpmStalenessSlowMult * mc.utilStalenessTicks()
+}
+
+func (mc *MetricsCollector) isDeviceStatePublishable(st *deviceState) bool {
+	if st == nil || st.info == nil || mc.countFailed || st.invalidated || !st.hasSeenTick {
+		return false
+	}
+	return mc.tickCount <= st.lastSeenTick || mc.tickCount-st.lastSeenTick <= mc.utilStalenessTicks()
+}
+
+func (mc *MetricsCollector) isUtilCounterPublishable(us *deviceUtilState) bool {
+	if us == nil || !us.emitted || us.unsupported || !us.hasValidRead {
+		return false
+	}
+	return mc.tickCount <= us.lastValidTick || mc.tickCount-us.lastValidTick <= mc.utilStalenessTicks()
+}
+
+func (mc *MetricsCollector) isGpmCounterPublishable(c *gpmCounterState) bool {
+	if c == nil || !c.emitted || !c.hasValidRead {
+		return false
+	}
+	return mc.tickCount <= c.lastValidTick || mc.tickCount-c.lastValidTick <= mc.gpmStalenessTicks()
+}
+
+func (mc *MetricsCollector) isUnhealthyXidWithinRetention(st *deviceState) bool {
+	since := st.invalidatedAt
+	if mc.countFailed && (since.IsZero() || (!mc.countFailedAt.IsZero() && mc.countFailedAt.Before(since))) {
+		since = mc.countFailedAt
+	}
+	if since.IsZero() {
+		return true
+	}
+	return !mc.now().After(since.Add(mc.xidRetentionDuration()))
+}
+
 func (mc *MetricsCollector) buildDeviceTelemetry(
 	nodeName string,
 	st *deviceState,
@@ -1348,6 +1471,13 @@ func (mc *MetricsCollector) buildDeviceTelemetry(
 		GpuUuid:  st.info.Uuid,
 		GpuModel: st.info.ModelName,
 	}
+	if !mc.isDeviceStatePublishable(st) {
+		if collectAll && mc.isUnhealthyXidWithinRetention(st) {
+			dt.XidErrors = mc.xidErrorsForDevice(st.info.Uuid)
+		}
+		return dt
+	}
+
 	if st.info.TotalMemory > 0 {
 		dt.MemoryTotalBytes = prometheus.ValidFloat64(float64(st.info.TotalMemory))
 	}
@@ -1366,16 +1496,16 @@ func (mc *MetricsCollector) buildDeviceTelemetry(
 		MigEnabled:        strconv.FormatBool(st.info.MigEnabled),
 	}
 	if !st.info.MigEnabled {
-		if st.smUtil.emitted && !st.smUtil.unsupported {
+		if mc.isUtilCounterPublishable(&st.smUtil) {
 			dt.SmUtilPercentSecondsTotal = prometheus.ValidFloat64(st.smUtil.accumulated)
 		}
-		if st.memUtil.emitted && !st.memUtil.unsupported {
+		if mc.isUtilCounterPublishable(&st.memUtil) {
 			dt.MemoryUtilPercentSecondsTotal = prometheus.ValidFloat64(st.memUtil.accumulated)
 		}
-		if st.encUtil.emitted && !st.encUtil.unsupported {
+		if mc.isUtilCounterPublishable(&st.encUtil) {
 			dt.EncUtilPercentSecondsTotal = prometheus.ValidFloat64(st.encUtil.accumulated)
 		}
-		if st.decUtil.emitted && !st.decUtil.unsupported {
+		if mc.isUtilCounterPublishable(&st.decUtil) {
 			dt.DecUtilPercentSecondsTotal = prometheus.ValidFloat64(st.decUtil.accumulated)
 		}
 	}
@@ -1407,13 +1537,13 @@ func (mc *MetricsCollector) buildDeviceTelemetry(
 	dt.RowRemapFailed = s.rowRemapFailed
 
 	if !st.info.MigEnabled && (!st.gpm.probed || st.gpm.supported) {
-		if st.gpm.grEngine.emitted {
+		if mc.isGpmCounterPublishable(&st.gpm.grEngine) {
 			dt.GrEngineActivePercentSecondsTotal = prometheus.ValidFloat64(st.gpm.grEngine.accumulated)
 		}
-		if st.gpm.tensor.emitted {
+		if mc.isGpmCounterPublishable(&st.gpm.tensor) {
 			dt.TensorActivePercentSecondsTotal = prometheus.ValidFloat64(st.gpm.tensor.accumulated)
 		}
-		if st.gpm.dram.emitted {
+		if mc.isGpmCounterPublishable(&st.gpm.dram) {
 			dt.DramActivePercentSecondsTotal = prometheus.ValidFloat64(st.gpm.dram.accumulated)
 		}
 	}
